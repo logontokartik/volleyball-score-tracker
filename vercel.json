@@ -13,6 +13,14 @@
     {
       "path": "/api/discover-sources",
       "schedule": "0 14 * * 1"
+    },
+    {
+      "path": "/api/sync-sessions",
+      "schedule": "0 9 * * *"
+    },
+    {
+      "path": "/api/session-reminders",
+      "schedule": "0 * * * *"
     }
   ]
 }

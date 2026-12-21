@@ -9,6 +9,7 @@ import FinalsView from './FinalsView';
 import MatchScoreDialog from './MatchScoreDialog';
 import RequestScoringAccess from './RequestScoringAccess';
 import TeamsView from './TeamsView';
+import ClubHomeSessions from './ClubHomeSessions';
 import { Card, CardContent } from './components/ui/card';
 import { isTournamentComplete } from './CompletedTournamentsView';
 import {
@@ -278,6 +279,28 @@ export default function TrackerView() {
   // this is presentation only and never a substitute for firestore.rules.
   const hiddenActive = Boolean(tournament?.hidden);
 
+  // The pre-sessions empty state, now the fallback for a club with no sessions and the
+  // admin's prompt to start a tournament.
+  const noTournamentCard = (
+    <Card>
+      <CardContent className="p-6 text-center text-gray-700">
+        <p className="mb-3">
+          {admin
+            ? 'No active tournament. Use Admin to create one and set it active.'
+            : 'No active tournament right now.'}
+        </p>
+        {admin && (
+          <Link
+            to={`/c/${slug}/admin`}
+            className="inline-flex items-center justify-center min-h-[48px] px-5 rounded-xl border border-gray-300 bg-white text-sm font-semibold text-gray-800 hover:bg-gray-50"
+          >
+            Open Admin
+          </Link>
+        )}
+      </CardContent>
+    </Card>
+  );
+
   // Until Firebase has replied once, `user` is null and so is every role derived from
   // it. Rendering the signed-out view here would show an admin "log in to score" and
   // no Admin tab for a few hundred milliseconds, then flip. (Club readiness needs no
@@ -295,25 +318,13 @@ export default function TrackerView() {
           <div className="p-6 text-center text-gray-600">Loading tournament…</div>
         )}
 
+        {/* No tournament is live: the club's sessions take the page. The old empty state
+            is kept as the fallback for clubs with no sessions, and admins still get it
+            underneath as the way to start a tournament. */}
         {!tournamentLoading && !activeTournamentId && (
-          <Card>
-            <CardContent className="p-6 text-center text-gray-700">
-              <p className="mb-3">
-                {admin
-                  ? 'No active tournament. Use Admin to create one and set it active.'
-                  : 'No active tournament right now.'}
-              </p>
-              {admin && (
-                <Link
-                  to={`/c/${slug}/admin`}
-                  className="inline-flex items-center justify-center min-h-[48px] px-5 rounded-xl border border-gray-300 bg-white text-sm font-semibold text-gray-800 hover:bg-gray-50"
-                >
-                  Open Admin
-                </Link>
-              )}
-            </CardContent>
-          </Card>
+          <ClubHomeSessions clubId={clubId} slug={slug} fallback={admin ? null : noTournamentCard} />
         )}
+        {!tournamentLoading && !activeTournamentId && admin && noTournamentCard}
 
         {!tournamentLoading && activeTournamentId && !tournament && (
           <Card>
@@ -323,6 +334,9 @@ export default function TrackerView() {
           </Card>
         )}
 
+        {/* A hidden active tournament is, to the public, no tournament at all — so the
+            sessions show here too, above the "No games live" card. */}
+        {!tournamentLoading && hiddenActive && <ClubHomeSessions clubId={clubId} slug={slug} />}
         {!tournamentLoading && hiddenActive && (
           <Card>
             <CardContent className="p-6 text-center text-gray-700">

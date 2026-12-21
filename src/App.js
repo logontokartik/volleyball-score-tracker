@@ -14,6 +14,12 @@ import EventDetailPage from './EventDetailPage';
 import PlayersPage from './PlayersPage';
 import ProfilePublicPage from './ProfilePublicPage';
 import ProfileEditPage from './ProfileEditPage';
+import SchedulePage from './SchedulePage';
+import SessionDetailPage from './SessionDetailPage';
+import RosterPage from './RosterPage';
+import ClubMorePage from './ClubMorePage';
+import MySessionsView from './MySessionsView';
+import RsvpLinkPage from './RsvpLinkPage';
 import { AuthProvider } from './AuthContext';
 import { ProfileProvider } from './ProfileContext';
 import { ClubProvider, useClub, useClubOptional } from './ClubContext';
@@ -33,7 +39,7 @@ const DEFAULT_CLUB_SLUG = process.env.REACT_APP_DEFAULT_CLUB_SLUG || 'gvbl';
 /**
  * One compact row on every viewport: back affordance, club name, account.
  *
- * The three club sections are NOT here on a phone — they are the bottom tab bar, which
+ * The club sections are NOT here on a phone — they are the bottom tab bar, which
  * is where a thumb is while the other hand is holding a whistle. From `sm:` up they come
  * back into this row as text links.
  */
@@ -118,9 +124,8 @@ function ClubLayout() {
   return (
     <ClubProvider slug={slug}>
       <SiteNav />
-      {/* TrackerView, CompletedTournamentsView and ArchiveHub each bring their own page
-          wrapper, so the room for the fixed bottom bar is reserved here, once, for all of
-          them — otherwise the last score tile sits under the bar and cannot be tapped.
+      {/* Every club page brings its own page wrapper, so the room for the fixed bottom
+          bar is reserved here, once, for all of them — otherwise the last score tile sits under the bar and cannot be tapped.
           The reserved strip is exactly the bar's own height, so at full scroll the bar
           covers it and the dark shell never shows through. */}
       <div className="pb-[calc(4rem+env(safe-area-inset-bottom))] sm:pb-0">
@@ -251,8 +256,20 @@ export default function App() {
                 <Route index element={<ConsentPage />} />
               </Route>
 
+              {/* A player's personal RSVP link, from a reminder email or a WhatsApp/text an
+                  admin sent. Like the waiver link the token is the authorisation, but this
+                  page reads everything through /api/rsvp rather than Firestore, so it needs
+                  no club provider — just the header, and no bottom bar: the person holding
+                  this link usually has no account and nowhere else in the app to go. */}
+              <Route path="/c/:slug/r/:token" element={<><SiteNav /><RsvpLinkPage /></>} />
+
               <Route path="/c/:slug" element={<ClubLayout />}>
                 <Route index element={<TrackerView />} />
+                <Route path="schedule" element={<SchedulePage />} />
+                <Route path="s/:sessionId" element={<SessionDetailPage />} />
+                <Route path="roster" element={<RosterPage />} />
+                <Route path="more" element={<ClubMorePage />} />
+                <Route path="me" element={<MySessionsView />} />
                 <Route path="completed" element={<CompletedTournamentsView />} />
                 <Route path="archive" element={<ArchiveHub />} />
                 <Route path="admin" element={<ClubAdminRoute />} />

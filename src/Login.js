@@ -162,6 +162,14 @@ export default function Login() {
             )}
           </div>
 
+          {/* In this menu rather than the header links: those already carry up to six
+              sections beside the club name at 640px and have no room left, and "my"
+              pages belong with the account anyway. Phones also reach it through More. */}
+          {club?.slug && (
+            <Link to={`/c/${club.slug}/me`} role="menuitem" className={menuItemClass}>
+              My sessions
+            </Link>
+          )}
           <Link to="/play" role="menuitem" className={menuItemClass}>
             Find pickup
           </Link>

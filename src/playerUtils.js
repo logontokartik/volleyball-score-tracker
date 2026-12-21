@@ -65,8 +65,40 @@ export function normalizePlayerInput(input) {
     nameLower: name.toLowerCase(),
     position: POSITIONS.includes(text(input?.position)) ? text(input.position) : '',
     email: normalizePlayerEmail(input?.email),
+    // Private, like the email: callers write it to playerContacts, never to players.
+    phone: normalizePlayerPhone(input?.phone),
+    // Public. "Manager" is printed on the roster for everyone to see, so unlike the
+    // contact fields it belongs on the player document.
+    isManager: input?.isManager === true,
   };
 }
+
+/**
+ * Digits only, with the leading '+' kept if one was typed.
+ *
+ * Stored this way (E.164-ish) because the two things that consume it — `wa.me/<digits>`
+ * and `sms:<digits>` reminder links — want bare digits, and because "(617) 555-0100" and
+ * "617.555.0100" are the same phone and should not look like two. No country code is
+ * guessed: a roster that is mostly local numbers is still dialable from a local phone,
+ * and inventing a "+1" would be wrong for every player who is not.
+ */
+export function normalizePlayerPhone(phone) {
+  const raw = text(phone);
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  return raw.startsWith('+') ? `+${digits}` : digits;
+}
+
+const phoneDigitCount = (phone) => String(phone || '').replace(/\D/g, '').length;
+
+// 7–15 digits: shorter than any real subscriber number is a typo, longer than E.164
+// allows is two numbers run together. Anything between is accepted — same philosophy as
+// the email check: a typo catcher, not a validator.
+const looksLikePhone = (phone) => {
+  const n = phoneDigitCount(phone);
+  return n >= 7 && n <= 15;
+};
 
 // Deliberately loose, and the same expression the invite endpoint uses. This is a typo
 // catcher, not an address validator — the field is optional, and rejecting a real but
@@ -83,7 +115,63 @@ export function validatePlayerInput(input) {
   if (!p.name) return 'A player needs a name.';
   if (p.name.length > 80) return 'That name is too long.';
   if (p.email && !EMAIL_RE.test(p.email)) return 'That email address does not look right.';
+  if (p.phone && !looksLikePhone(p.phone)) return 'That phone number does not look right.';
   return '';
+}
+
+/**
+ * Two letters for an avatar circle: first and last initials, or the first two letters of
+ * a one-word name. '?' for no name, so the circle is never empty.
+ *
+ * profileUtils has the same idea for community profiles, but it imports from this file,
+ * so importing back would make the two modules circular.
+ */
+export function initialsFor(name) {
+  const parts = text(name).split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+/**
+ * "Name, email, phone" per line → `[{ name, email, phone }]`, for pasting a roster out of
+ * a spreadsheet or a group chat.
+ *
+ * Fields after the name are recognised by SHAPE rather than by position: people paste
+ * "Priya, 617-555-0100, priya@x.com" as often as the documented order, and a column
+ * order rule nobody remembers would silently put phones in the email field. Something
+ * with an '@' is the email; something that is only phone punctuation with 7–15 digits is
+ * the phone; the first thing that is neither is the name. Commas, tabs and semicolons all
+ * separate, so a copy straight out of Sheets (tab-separated) works too.
+ *
+ * Nothing is validated here — every row still goes through validatePlayerInput before it
+ * is saved, so the preview can show which lines will fail and why instead of dropping
+ * them silently.
+ */
+export function parseBulkPlayers(input) {
+  const rows = [];
+  String(input ?? '')
+    .split(/\r?\n/)
+    .forEach((line) => {
+      const parts = line.split(/[,;\t]/).map(text).filter(Boolean);
+      if (!parts.length) return;
+      let name = '';
+      let email = '';
+      let phone = '';
+      parts.forEach((part) => {
+        if (!email && part.includes('@')) email = part;
+        else if (!phone && /^\+?[\d\s().-]+$/.test(part) && looksLikePhone(part)) phone = part;
+        else if (!name) name = part;
+      });
+      // A header row copied along with the data ("Name, Email, Phone") is not a player.
+      if (!email && !phone && /^name$/i.test(name)) return;
+      rows.push({
+        name,
+        email: normalizePlayerEmail(email),
+        phone: normalizePlayerPhone(phone),
+      });
+    });
+  return rows;
 }
 
 /** The ids on one team, or [] — never undefined, so callers can map straight over it. */

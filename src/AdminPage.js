@@ -30,6 +30,7 @@ import AdminTeamsEditor from './AdminTeamsEditor';
 import AdminScoringEditor from './AdminScoringEditor';
 import ConfirmDialog from './components/ConfirmDialog';
 import ClubMembersAdmin from './ClubMembersAdmin';
+import AdminSessionsEditor from './AdminSessionsEditor';
 
 function firestoreRulesHint(err) {
   const code = err?.code;
@@ -802,6 +803,10 @@ export default function AdminPage() {
           </ul>
         )}
       </div>
+
+      {/* Sessions are club-wide like membership, not part of any tournament. The Schedule
+          page links straight here (#sessions). */}
+      <AdminSessionsEditor />
 
       {/* Membership is club-wide rather than per-tournament, so it sits alongside the
           tournament list rather than inside it. Collapsed by default — it is the one
