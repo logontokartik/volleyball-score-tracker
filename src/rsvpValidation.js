@@ -25,7 +25,7 @@ export function parseClubRef(value) {
   return CLUB_REF_RE.test(club) ? club : null;
 }
 
-/** `{ club, token }` from the GET query, or `{ error }`. */
+/** `{ club, token }` from a request body, or `{ error }`. */
 export function parseRsvpLookup({ club, token } = {}) {
   const c = parseClubRef(club);
   if (!c) return { error: 'Invalid club.' };
@@ -34,18 +34,28 @@ export function parseRsvpLookup({ club, token } = {}) {
   return { club: c, token: t };
 }
 
-/** `{ club, token, sessionId, status }` from the POST body, or `{ error }`. */
-export function parseRsvpAnswer(body) {
+/**
+ * The POST /api/rsvp body, or `{ error }`. Both calls are POSTs so the token rides in the
+ * body: a GET query string is written to the platform's request logs, and the token is
+ * the whole authorisation.
+ *
+ *   { action:'lookup', club, token }                     -> { action, club, token }
+ *   { action:'answer', club, token, sessionId, status }  -> { action, club, token, sessionId, status }
+ */
+export function parseRsvpRequest(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: 'Malformed request body.' };
   }
+  const action = str(body.action);
+  if (action !== 'lookup' && action !== 'answer') return { error: 'Unknown action.' };
   const base = parseRsvpLookup(body);
   if (base.error) return base;
+  if (action === 'lookup') return { action, ...base };
   const sessionId = str(body.sessionId);
   if (!SESSION_ID_RE.test(sessionId)) return { error: 'Invalid session.' };
   const status = str(body.status);
   if (!RSVP_STATUSES.includes(status)) return { error: 'Status must be "in" or "out".' };
-  return { ...base, sessionId, status };
+  return { action, ...base, sessionId, status };
 }
 
 /**

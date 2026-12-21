@@ -12,7 +12,7 @@ rules_version = '2';
 //   clubs/{clubId}/invites/{emailLower}  { email, role, invitedBy, createdAt }
 //   clubs/{clubId}/tournaments/{id}      teams, schedule, scores, rosters
 //   clubs/{clubId}/players/{playerId}    { name, position, uid?, … } — public
-//   clubs/{clubId}/playerContacts/{id}   { email, … } — club-private
+//   clubs/{clubId}/playerContacts/{id}   { email, phone } — club admins only
 //   clubs/{clubId}/consentRequests/{tok} { playerId, status } — the emailed link
 //   clubs/{clubId}/consents/{tok}        signed waiver — club-private, immutable
 //   clubs/{clubId}/series/{id}           recurring-session rule — public
@@ -74,6 +74,27 @@ service cloud.firestore {
     // Dark and records the final. Title, time, status, who is invited — everything that
     // decides whether and when people turn up — stays with the admin, and the same
     // default holds: a field nobody lists here is admin-only.
+    // A self-RSVP must land on a session the player could actually be answering: it
+    // exists, is still on, has not started, and invites them. Without this a linked
+    // player could rewrite last month's attendance (it feeds GP on the roster), answer a
+    // cancelled date, or put themselves on a hand-picked list they were left off. Every
+    // field is guarded with `in` because one-offs and older sessions may lack `invite`,
+    // and reading an absent field is an evaluation error. An absent `invite` means the
+    // stored list is authoritative, matching resolveInvitedIds in src/sessionUtils.js.
+    function sessionRef(clubId, sessionId) {
+      return /databases/$(database)/documents/clubs/$(clubId)/sessions/$(sessionId);
+    }
+    function sessionOpenTo(s, playerId) {
+      return 'status' in s && s.status == 'scheduled'
+        && 'startsAt' in s && s.startsAt > request.time
+        && (('invite' in s && s.invite == 'roster')
+            || ((!('invite' in s) || s.invite == 'custom')
+                && 'invitedPlayerIds' in s && playerId in s.invitedPlayerIds));
+    }
+    function selfRsvpAllowed(clubId, sessionId, playerId) {
+      return exists(sessionRef(clubId, sessionId))
+        && sessionOpenTo(get(sessionRef(clubId, sessionId)).data, playerId);
+    }
     function sessionScorerFieldsOnly() {
       return request.resource.data.diff(resource.data)
         .affectedKeys().hasOnly(['score', 'lightPlayerIds', 'darkPlayerIds']);
@@ -299,8 +320,13 @@ service cloud.firestore {
       }
       // Keyed by the SAME player id, so a contact row is worthless on its own: without
       // the public document it is an email with no name attached to it.
+      //
+      // Admin-only, not members: the row carries phone numbers as well as emails, and a
+      // scorer's job (live scores, Light/Dark splits) needs neither. Every screen that
+      // prints a contact — roster edit, reminders, share links — is already admin-only,
+      // so widening this to scorers would hand out an address book nobody uses.
       match /playerContacts/{playerId} {
-        allow read: if isMember(clubId) || isSuper();
+        allow read: if isClubAdmin(clubId);
         allow write: if isClubAdmin(clubId);
       }
 
@@ -375,10 +401,14 @@ service cloud.firestore {
         // verified-email match against playerContacts) — players/ stays admin-write, so
         // nobody can claim a roster spot by writing their own uid onto it. `via` is
         // pinned to 'app' so a self-answer cannot pass itself off as the admin's.
+        // selfRsvpAllowed keeps self-answers (and withdrawals) to upcoming, scheduled
+        // sessions the player is invited to; the admin branch has no such limit, since
+        // correcting history is exactly what an admin may need to do.
         match /rsvps/{playerId} {
           allow read: if true;
           allow write: if isClubAdmin(clubId);
           allow create, update: if isLinkedPlayer(clubId, playerId)
+            && selfRsvpAllowed(clubId, sessionId, playerId)
             && request.resource.data.keys()
                  .hasOnly(['playerId', 'status', 'via', 'uid', 'respondedAt'])
             && request.resource.data.playerId == playerId
@@ -386,7 +416,8 @@ service cloud.firestore {
             && request.resource.data.via == 'app'
             && (!('uid' in request.resource.data)
                 || request.resource.data.uid == request.auth.uid);
-          allow delete: if isLinkedPlayer(clubId, playerId);
+          allow delete: if isLinkedPlayer(clubId, playerId)
+            && selfRsvpAllowed(clubId, sessionId, playerId);
         }
       }
 

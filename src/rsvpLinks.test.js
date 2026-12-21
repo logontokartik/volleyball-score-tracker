@@ -2,8 +2,8 @@ import { rsvpPath } from './rsvpPaths';
 import {
   maskToken,
   parseClubRef,
-  parseRsvpAnswer,
   parseRsvpLookup,
+  parseRsvpRequest,
 } from './rsvpValidation';
 import { applyMyStatus, formatSessionWhen, playedSession, sideFor } from './rsvpHelpers';
 
@@ -46,19 +46,34 @@ describe('parseRsvpLookup', () => {
   });
 });
 
-describe('parseRsvpAnswer', () => {
-  const good = { club: 'c1', token: TOKEN, sessionId: 'ser1_20261222', status: 'in' };
+describe('parseRsvpRequest', () => {
+  const good = { action: 'answer', club: 'c1', token: TOKEN, sessionId: 'ser1_20261222', status: 'in' };
+  it('accepts a lookup, keeping only club and token', () => {
+    expect(parseRsvpRequest({ action: 'lookup', club: 'c1', token: TOKEN, sessionId: 'x' })).toEqual({
+      action: 'lookup',
+      club: 'c1',
+      token: TOKEN,
+    });
+  });
+  it('validates the token on a lookup too', () => {
+    expect(parseRsvpRequest({ action: 'lookup', club: 'c1', token: 'abc' }).error).toBeTruthy();
+  });
   it('accepts a well-formed answer', () => {
-    expect(parseRsvpAnswer(good)).toEqual(good);
+    expect(parseRsvpRequest(good)).toEqual(good);
+  });
+  it('rejects a missing or unknown action', () => {
+    const { action, ...noAction } = good;
+    expect(parseRsvpRequest(noAction).error).toBe('Unknown action.');
+    expect(parseRsvpRequest({ ...good, action: 'delete' }).error).toBe('Unknown action.');
   });
   it('rejects statuses other than in/out', () => {
-    expect(parseRsvpAnswer({ ...good, status: 'maybe' }).error).toMatch(/in.*out/);
-    expect(parseRsvpAnswer({ ...good, status: undefined }).error).toBeTruthy();
+    expect(parseRsvpRequest({ ...good, status: 'maybe' }).error).toMatch(/in.*out/);
+    expect(parseRsvpRequest({ ...good, status: undefined }).error).toBeTruthy();
   });
   it('rejects bad session ids and bodies', () => {
-    expect(parseRsvpAnswer({ ...good, sessionId: 'a/b' }).error).toBe('Invalid session.');
-    expect(parseRsvpAnswer(null).error).toBeTruthy();
-    expect(parseRsvpAnswer([good]).error).toBeTruthy();
+    expect(parseRsvpRequest({ ...good, sessionId: 'a/b' }).error).toBe('Invalid session.');
+    expect(parseRsvpRequest(null).error).toBeTruthy();
+    expect(parseRsvpRequest([good]).error).toBeTruthy();
   });
 });
 

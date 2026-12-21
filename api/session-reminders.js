@@ -29,6 +29,8 @@
  * next hour's, or a Vercel retry) therefore cannot both send. If every send for a claimed
  * session then fails, the claim is released so the next run tries again; a partial
  * failure keeps the claim, because re-sending would double-email everyone who did get it.
+ * Within one claim, each Resend batch carries an Idempotency-Key derived from the session
+ * and its `remindedAt` stamp, so the one retry after a network error cannot double-send.
  * Without RESEND_API_KEY the cron logs what it would have sent and claims nothing, so
  * configuring email later still reminds the sessions that are due.
  *
@@ -192,31 +194,23 @@ async function ensureToken(ctx, playerId, FieldValue) {
   return token;
 }
 
-async function seriesTimeZone(ctx, session, tzCache) {
-  if (!session.seriesId) return DEFAULT_TZ;
-  const key = `${ctx.clubRef.id}/${session.seriesId}`;
-  if (!tzCache.has(key)) {
-    const snap = await ctx.clubRef.collection('series').doc(session.seriesId).get();
-    tzCache.set(key, (snap.exists && snap.get('timezone')) || DEFAULT_TZ);
-  }
-  return tzCache.get(key);
-}
-
 /**
  * Build one email per invited player with a valid address. Mints missing tokens as a
  * side effect, so call it only once the session is claimed (or, without email
  * configured, with `dryRun` to count without minting).
  */
-async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, tzCache, dryRun }) {
+async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun }) {
   const invited = resolveInvitedIds(session, [...ctx.nameById.keys()]).filter((id) => ctx.nameById.has(id));
   if (!invited.length) return { emails: [], invited: 0, noEmail: 0 };
 
   const contactRefs = invited.map((id) => ctx.clubRef.collection('playerContacts').doc(id));
-  const [contactSnaps, rsvpSnap, timeZone] = await Promise.all([
+  const [contactSnaps, rsvpSnap] = await Promise.all([
     db.getAll(...contactRefs),
     sessionSnap.ref.collection('rsvps').get(),
-    seriesTimeZone(ctx, session, tzCache),
   ]);
+  // Every session stores the zone it was generated (or created) in, so the email names
+  // the same wall-clock time the schedule shows.
+  const timeZone = session.timezone || DEFAULT_TZ;
   const statusById = new Map(rsvpSnap.docs.map((d) => [d.id, d.get('status')]));
 
   const emails = [];
@@ -247,29 +241,52 @@ async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, tzCache,
   return { emails, invited: invited.length, noEmail };
 }
 
-/** Send via Resend's batch endpoint; returns how many were accepted. */
-async function sendEmails(emails, logTag) {
+/**
+ * Idempotency-key prefix for this send: the session plus the `remindedAt` value this run
+ * just stamped. Read back rather than computed because the stamp is a server timestamp.
+ * One claim = one key, so a retried request inside this run is collapsed by Resend,
+ * while a later claim (the cron after a release, or an admin's deliberate re-send) gets a
+ * fresh key and really sends.
+ */
+async function claimKey(sessionSnap) {
+  const fresh = await sessionSnap.ref.get();
+  const stamp = fresh.get('remindedAt');
+  const clubId = sessionSnap.ref.parent.parent.id;
+  return `session-reminder/${clubId}/${sessionSnap.id}/${stamp?.toMillis?.() ?? 'unstamped'}`;
+}
+
+/**
+ * Send via Resend's batch endpoint; returns how many were accepted.
+ *
+ * A network error leaves it unknown whether Resend received the chunk, so the chunk is
+ * retried once with the same `Idempotency-Key` (`${keyBase}/${chunkIndex}`): if the first
+ * attempt did land, Resend replays its response instead of emailing everyone twice. Keys
+ * live 24h on Resend's side, far longer than this loop.
+ */
+async function sendEmails(emails, logTag, keyBase) {
   let sent = 0;
   for (let i = 0; i < emails.length; i += RESEND_BATCH_MAX) {
     const chunk = emails.slice(i, i + RESEND_BATCH_MAX);
-    try {
-      const res = await fetch('https://api.resend.com/emails/batch', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-        },
-        body: JSON.stringify(chunk.map((e) => e.message)),
-      });
-      if (!res.ok) {
-        // Only the error's name: Resend's message text can quote the offending address.
-        const detail = await res.json().catch(() => ({}));
-        console.error(`[session-reminders] ${logTag} resend ${res.status} ${detail?.name || ''}`);
-        continue;
+    const body = JSON.stringify(chunk.map((e) => e.message));
+    const headers = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+      'idempotency-key': `${keyBase}/${i / RESEND_BATCH_MAX}`,
+    };
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const res = await fetch('https://api.resend.com/emails/batch', { method: 'POST', headers, body });
+        if (!res.ok) {
+          // Only the error's name: Resend's message text can quote the offending address.
+          const detail = await res.json().catch(() => ({}));
+          console.error(`[session-reminders] ${logTag} resend ${res.status} ${detail?.name || ''}`);
+        } else {
+          sent += chunk.length;
+        }
+        break;
+      } catch (err) {
+        console.error(`[session-reminders] ${logTag} resend network error (attempt ${attempt}):`, err.message);
       }
-      sent += chunk.length;
-    } catch (err) {
-      console.error(`[session-reminders] ${logTag} resend network error:`, err.message);
     }
   }
   return sent;
@@ -279,7 +296,7 @@ async function sendEmails(emails, logTag) {
  * Remind one session. `claim` (cron) makes the remindedAt write conditional on it still
  * being unset; without it (admin) remindedAt is simply stamped.
  */
-async function remindSession({ db, FieldValue, sessionSnap, ctxCache, tzCache, claim }) {
+async function remindSession({ db, FieldValue, sessionSnap, ctxCache, claim }) {
   const clubRef = sessionSnap.ref.parent.parent;
   const ctx = await clubContext(clubRef, ctxCache);
   const tag = `club=${clubRef.id} session=${sessionSnap.id}`;
@@ -287,7 +304,7 @@ async function remindSession({ db, FieldValue, sessionSnap, ctxCache, tzCache, c
 
   if (!process.env.RESEND_API_KEY) {
     const { emails, invited, noEmail } = await buildEmails({
-      db, ctx, sessionSnap, session, FieldValue, tzCache, dryRun: true,
+      db, ctx, sessionSnap, session, FieldValue, dryRun: true,
     });
     console.log(`[session-reminders] ${tag} RESEND_API_KEY unset; would email ${emails.length}/${invited} (no email: ${noEmail})`);
     return { sessionId: sessionSnap.id, clubId: clubRef.id, skipped: 'email-not-configured', invited, wouldSend: emails.length };
@@ -313,8 +330,8 @@ async function remindSession({ db, FieldValue, sessionSnap, ctxCache, tzCache, c
   let built;
   let sent;
   try {
-    built = await buildEmails({ db, ctx, sessionSnap, session, FieldValue, tzCache, dryRun: false });
-    sent = built.emails.length ? await sendEmails(built.emails, tag) : 0;
+    built = await buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun: false });
+    sent = built.emails.length ? await sendEmails(built.emails, tag, await claimKey(sessionSnap)) : 0;
   } catch (err) {
     await release().catch(() => {});
     throw err;
@@ -343,14 +360,13 @@ async function runCron(admin) {
 
   const due = snap.docs.filter((d) => d.ref.parent.parent && dueForReminder(d.data(), now));
   const ctxCache = new Map();
-  const tzCache = new Map();
   const results = [];
   const errors = [];
   // Sequential on purpose: Resend allows ~10 requests/second per team, and an hourly
   // cron has no reason to race it.
   for (const sessionSnap of due) {
     try {
-      results.push(await remindSession({ db, FieldValue, sessionSnap, ctxCache, tzCache, claim: true }));
+      results.push(await remindSession({ db, FieldValue, sessionSnap, ctxCache, claim: true }));
     } catch (err) {
       console.error(`[session-reminders] ${sessionSnap.ref.path}:`, err);
       errors.push({ sessionId: sessionSnap.id, error: String(err.message || err) });
@@ -423,7 +439,6 @@ async function runAdmin(request, idToken) {
     FieldValue: admin.FieldValue,
     sessionSnap,
     ctxCache: new Map(),
-    tzCache: new Map(),
     claim: false,
   });
   if (result.attempted && !result.emailed) {

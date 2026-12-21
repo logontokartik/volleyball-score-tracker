@@ -23,7 +23,7 @@ import {
 import { db } from './firebase';
 import { useAuth } from './AuthContext';
 import { useClub } from './ClubContext';
-import { seriesCol, seriesDoc, sessionDoc, sessionsCol } from './clubPaths';
+import { rsvpsCol, seriesCol, seriesDoc, sessionDoc, sessionsCol } from './clubPaths';
 import { SESSION_TYPES, TYPE_META, buildSessionFromSeries, planSeriesSync } from './sessionUtils';
 import { useClubPlayerList, useClubSeries } from './useClubSessions';
 import ConfirmDialog from './components/ConfirmDialog';
@@ -127,6 +127,30 @@ function applyPlan(batch, clubId, plan) {
     );
   }
   for (const id of plan.delete) batch.delete(sessionDoc(clubId, id));
+}
+
+// Comfortably under Firestore's 500-writes-per-batch cap.
+const MAX_BATCH_OPS = 450;
+
+/**
+ * Delete the `rsvps` of sessions that a plan just deleted. Session ids are deterministic
+ * (`${seriesId}_YYYYMMDD`), so answers left behind would reappear the moment the same date
+ * is recreated — pause then resume, or a weekday removed and re-added — showing players
+ * "In" for a session they never answered. Firestore does not cascade deletes, hence this.
+ *
+ * Run AFTER the main batch has committed: if it fails, the worst case is orphans under
+ * sessions that no longer exist (the old behaviour), never answers wiped from sessions
+ * that are still on. Separate batches because a roster's worth of answers on eight dates
+ * can exceed one batch's cap.
+ */
+async function deleteRsvpsOf(clubId, sessionIds) {
+  const snaps = await Promise.all(sessionIds.map((id) => getDocs(rsvpsCol(clubId, id))));
+  const refs = snaps.flatMap((snap) => snap.docs.map((d) => d.ref));
+  for (let i = 0; i < refs.length; i += MAX_BATCH_OPS) {
+    const batch = writeBatch(db);
+    for (const ref of refs.slice(i, i + MAX_BATCH_OPS)) batch.delete(ref);
+    await batch.commit();
+  }
 }
 
 async function existingSessionsOf(clubId, seriesId) {
@@ -320,6 +344,7 @@ function SeriesForm({ initial, seriesId, players, onSaved, onCancel }) {
       );
       applyPlan(batch, clubId, plan);
       await batch.commit();
+      await deleteRsvpsOf(clubId, plan.delete);
       onSaved(
         `Saved. ${plan.create.length} session${plan.create.length === 1 ? '' : 's'} added, ${plan.update.length} updated, ${plan.delete.length} removed.`
       );
@@ -505,6 +530,7 @@ export default function AdminSessionsEditor() {
       batch.update(seriesDoc(clubId, id), { active });
       applyPlan(batch, clubId, plan);
       await batch.commit();
+      await deleteRsvpsOf(clubId, plan.delete);
       setNotice(active ? `Resumed — ${plan.create.length} sessions added.` : `Paused — ${plan.delete.length} upcoming sessions removed.`);
     } catch (err) {
       setError(errorText(err));
@@ -533,6 +559,7 @@ export default function AdminSessionsEditor() {
       for (const id of plan.delete) batch.delete(sessionDoc(clubId, id));
       batch.delete(seriesDoc(clubId, s.id));
       await batch.commit();
+      await deleteRsvpsOf(clubId, plan.delete);
       setPendingDelete(null);
       setNotice(`Deleted "${s.title || TYPE_META[s.type]?.label}" and ${plan.delete.length} upcoming sessions.`);
     } catch (err) {

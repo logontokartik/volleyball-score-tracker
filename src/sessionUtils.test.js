@@ -8,6 +8,7 @@ import {
   resolveInvitedIds,
   weekdayOf,
   TYPE_META,
+  DEFAULT_TIMEZONE,
 } from './sessionUtils';
 
 const NY = 'America/New_York';
@@ -118,6 +119,21 @@ describe('session building', () => {
     });
     expect(s.startsAt.toISOString()).toBe('2026-12-23T00:15:00.000Z');
     expect(resolveInvitedIds(s, ['p1', 'p2'])).toEqual(['p1', 'p2']);
+  });
+
+  test('every session stores the zone its start time was set in', () => {
+    const chicago = buildSessionFromSeries({ ...baseSeries, timezone: 'America/Chicago' }, 'ser1', '2026-12-22');
+    expect(chicago.timezone).toBe('America/Chicago');
+    expect(chicago.startsAt.toISOString()).toBe('2026-12-23T01:15:00.000Z');
+  });
+
+  test('a series with no timezone defaults to New York, never the host zone', () => {
+    const { timezone, ...noZone } = baseSeries;
+    const s = buildSessionFromSeries(noZone, 'ser1', '2026-12-22');
+    expect(DEFAULT_TIMEZONE).toBe(NY);
+    expect(s.timezone).toBe(NY);
+    expect(s.startsAt.toISOString()).toBe('2026-12-23T00:15:00.000Z');
+    expect(zonedWallTimeToDate('2026-12-22', '19:15', undefined).toISOString()).toBe('2026-12-23T00:15:00.000Z');
   });
 
   test('custom series copies the picked players', () => {
@@ -246,6 +262,22 @@ describe('planSeriesSync', () => {
     const plan = planSeriesSync({ series: { ...baseSeries, endDate: '2026-12-29' }, seriesId: 'ser1', existingSessions: existing, now });
     expect(plan.delete).toHaveLength(6);
     expect(plan.delete).not.toContain('ser1_20261229');
+  });
+
+  test('a zone change updates timezone and startsAt on future sessions', () => {
+    const existing = materialise(planSeriesSync({ series: baseSeries, seriesId: 'ser1', existingSessions: [], now }));
+    const plan = planSeriesSync({ series: { ...baseSeries, timezone: 'America/Denver' }, seriesId: 'ser1', existingSessions: existing, now });
+    expect(plan.update).toHaveLength(8);
+    expect(plan.update[0].data.timezone).toBe('America/Denver');
+    expect(plan.update[0].data.startsAt.toISOString()).toBe('2026-12-23T02:15:00.000Z');
+  });
+
+  test('a session stored without a timezone gets it backfilled', () => {
+    const existing = materialise(planSeriesSync({ series: baseSeries, seriesId: 'ser1', existingSessions: [], now })).map(
+      ({ timezone, ...rest }) => rest
+    );
+    const plan = planSeriesSync({ series: baseSeries, seriesId: 'ser1', existingSessions: existing, now });
+    expect(plan.update.every((u) => JSON.stringify(u.data) === JSON.stringify({ timezone: NY }))).toBe(true);
   });
 
   test('keeps valid occurrences beyond a shrunken window', () => {

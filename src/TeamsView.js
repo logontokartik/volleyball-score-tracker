@@ -27,12 +27,13 @@ import {
  * The club's players, live.
  *
  * Two subscriptions rather than one because the two collections have two audiences:
- * `players` is public and everyone gets it, `playerContacts` is club-only and a
- * spectator's read of it is *supposed* to fail. Attempting it anyway and treating the
- * denial as "no contacts" would fill the console with permission errors on every public
- * page load, so the contacts listener is only opened for members.
+ * `players` is public and everyone gets it, `playerContacts` is club-admin-only and
+ * anyone else's read of it is *supposed* to fail (scorers included: the rows carry phone
+ * numbers). Attempting it anyway and treating the denial as "no contacts" would fill the
+ * console with permission errors on every page load, so the contacts listener is only
+ * opened for admins.
  */
-function useClubPlayers(clubId, isMember) {
+function useClubPlayers(clubId, isAdmin) {
   const [players, setPlayers] = useState([]);
   const [emails, setEmails] = useState(() => new Map());
   const [loading, setLoading] = useState(true);
@@ -56,19 +57,19 @@ function useClubPlayers(clubId, isMember) {
   }, [clubId]);
 
   useEffect(() => {
-    if (!clubId || !isMember) {
+    if (!clubId || !isAdmin) {
       setEmails(new Map());
       return undefined;
     }
     const unsub = onSnapshot(
       playerContactsCol(clubId),
       (snap) => setEmails(new Map(snap.docs.map((d) => [d.id, d.data()?.email || '']))),
-      // A member who somehow cannot read these still gets the roster; the addresses
+      // An admin who somehow cannot read these still gets the roster; the addresses
       // simply do not appear. Nothing here is worth an error banner over.
       () => setEmails(new Map())
     );
     return () => unsub();
-  }, [clubId, isMember]);
+  }, [clubId, isAdmin]);
 
   return { players, emails, loading };
 }
@@ -84,7 +85,7 @@ function PositionChip({ position }) {
   );
 }
 
-/** Name, position, and — for club members only — the email address. */
+/** Name, position, and — for club admins only — the email address. */
 /**
  * The captain's marker.
  *
@@ -316,9 +317,9 @@ function EditPlayerForm({ player, email, onSave, onCancel, busy }) {
 
 export default function TeamsView({ tournament, teams, pools }) {
   const { clubId, isClubAdmin, canScore } = useClub();
-  const { players, emails, loading } = useClubPlayers(clubId, canScore);
-  // Waiver state is club business, not scoreboard content: members only, same as the
-  // email addresses above.
+  const { players, emails, loading } = useClubPlayers(clubId, isClubAdmin);
+  // Waiver state is club business, not scoreboard content: members only (consents are
+  // member-readable in firestore.rules, unlike contacts, which are admin-only).
   const consentByPlayer = useClubConsents(clubId, canScore);
 
   const [managing, setManaging] = useState(null);
@@ -418,7 +419,7 @@ export default function TeamsView({ tournament, teams, pools }) {
    * trace of it behind.
    */
   const savePlayer = useCallback(
-    async (playerId, form) => {
+    async (playerId, form, previousEmail) => {
       setBusy(true);
       setError('');
       try {
@@ -435,12 +436,16 @@ export default function TeamsView({ tournament, teams, pools }) {
         );
         // Merged, and the email field deleted rather than the whole document: the contact
         // row may also hold a phone number set from the Roster page, which this form does
-        // not show and so must not wipe.
-        await setDoc(
-          playerContactDoc(clubId, playerId),
-          { email: clean.email || deleteField(), updatedAt: serverTimestamp() },
-          { merge: true }
-        );
+        // not show and so must not wipe. Skipped entirely when the address is unchanged,
+        // so a form opened before the contacts listener delivered (blank field) cannot
+        // erase an address the admin never saw.
+        if ((clean.email || '') !== (previousEmail || '')) {
+          await setDoc(
+            playerContactDoc(clubId, playerId),
+            { email: clean.email || deleteField(), updatedAt: serverTimestamp() },
+            { merge: true }
+          );
+        }
         setEditing(null);
       } catch (e) {
         setError(e?.message || 'Could not save that player.');
@@ -550,7 +555,7 @@ export default function TeamsView({ tournament, teams, pools }) {
                           player={p}
                           email={emails.get(p.id)}
                           busy={busy}
-                          onSave={(form) => savePlayer(p.id, form)}
+                          onSave={(form) => savePlayer(p.id, form, emails.get(p.id))}
                           onCancel={() => setEditing(null)}
                         />
                       </li>

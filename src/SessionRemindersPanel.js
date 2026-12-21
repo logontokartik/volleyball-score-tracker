@@ -9,10 +9,8 @@
 // Each per-player message carries that player's personal RSVP link (no sign-in needed).
 // The group message carries only the public session URL: a personal link dropped in a
 // group chat would let everyone there answer as that one player.
-import React, { useEffect, useMemo, useState } from 'react';
-import { getDoc } from 'firebase/firestore';
+import React, { useMemo, useState } from 'react';
 import { useAuth } from './AuthContext';
-import { seriesDoc } from './clubPaths';
 import { ensureRsvpToken, rsvpLinkUrl, useRsvpTokens } from './rsvpLinks';
 import { useRosterPlayers } from './useRosterStats';
 import {
@@ -61,27 +59,14 @@ export default function SessionRemindersPanel({
   const { user } = useAuth();
   const { players, contacts } = useRosterPlayers(clubId, true);
   const tokens = useRsvpTokens(clubId, true);
-  const [timeZone, setTimeZone] = useState(DEFAULT_REMINDER_TZ);
   const [onlyUnanswered, setOnlyUnanswered] = useState(true);
   const [sending, setSending] = useState(false);
   const [emailResult, setEmailResult] = useState(null);
   const [notice, setNotice] = useState('');
   const [busyId, setBusyId] = useState('');
 
-  // Messages name the time in the series' zone, like the session itself was generated.
-  useEffect(() => {
-    if (!session.seriesId) return undefined;
-    let cancelled = false;
-    getDoc(seriesDoc(clubId, session.seriesId))
-      .then((snap) => {
-        const tz = snap.exists() ? snap.data()?.timezone : '';
-        if (!cancelled && tz) setTimeZone(tz);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [clubId, session.seriesId]);
+  // Messages name the time in the session's own zone, the one it was created in.
+  const timeZone = session.timezone || DEFAULT_REMINDER_TZ;
 
   const nameById = useMemo(() => new Map(players.map((p) => [p.id, p.name || ''])), [players]);
 

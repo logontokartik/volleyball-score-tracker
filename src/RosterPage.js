@@ -69,7 +69,7 @@ function ContactLine({ contact }) {
 export default function RosterPage() {
   const { clubId, club, slug, isClubAdmin } = useClub();
   const { user } = useAuth();
-  const { players, contacts, loading } = useRosterPlayers(clubId, isClubAdmin);
+  const { players, contacts, contactsLoaded, loading } = useRosterPlayers(clubId, isClubAdmin);
   const { gpById, loading: statsLoading } = useRosterStats(clubId);
   const [search, setSearch] = useState('');
 
@@ -159,7 +159,12 @@ export default function RosterPage() {
                   {isClubAdmin && (
                     <div className="pl-[52px]">
                       <ContactLine contact={contacts.get(p.id)} />
-                      <PlayerAdminActions clubId={clubId} player={p} contact={contacts.get(p.id)} />
+                      <PlayerAdminActions
+                        clubId={clubId}
+                        player={p}
+                        contact={contacts.get(p.id)}
+                        contactsLoaded={contactsLoaded}
+                      />
                     </div>
                   )}
                 </li>
@@ -204,7 +209,12 @@ export default function RosterPage() {
                       )}
                       {isClubAdmin && (
                         <td className="px-4 py-2">
-                          <PlayerAdminActions clubId={clubId} player={p} contact={contacts.get(p.id)} />
+                          <PlayerAdminActions
+                            clubId={clubId}
+                            player={p}
+                            contact={contacts.get(p.id)}
+                            contactsLoaded={contactsLoaded}
+                          />
                         </td>
                       )}
                     </tr>

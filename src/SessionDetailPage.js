@@ -7,19 +7,18 @@
 // firestore.rules), so the controls below are shown or hidden for usability only. The
 // rules are the gate: a linked player may write only their own rsvp, a scorer only the
 // teams and score, and everything else is admin.
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   Timestamp,
   deleteDoc,
-  getDoc,
   serverTimestamp,
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import { useAuth } from './AuthContext';
 import { useClub } from './ClubContext';
-import { rsvpDoc, seriesDoc, sessionDoc } from './clubPaths';
+import { rsvpDoc, sessionDoc } from './clubPaths';
 import {
   dateStrInZone,
   resolveInvitedIds,
@@ -49,9 +48,9 @@ import {
   sectionLabel,
 } from './communityUi';
 
-// One-off sessions carry no zone of their own, and neither does a series session once its
-// series is deleted. Every club so far is in New England, and the series editor defaults
-// to the same zone, so an edit made here agrees with how the session was created.
+// Every session stores the zone it was created in (`timezone`, from its series or the
+// one-off form). The fallback only covers a document written by hand without one; it is
+// the same default the editors and the recurrence engine use.
 export const DEFAULT_SESSION_TZ = 'America/New_York';
 
 /** 'HH:MM' (24h) of instant `date` on a wall clock in `timeZone`, for a time input. */
@@ -150,37 +149,19 @@ function NameList({ title, colour, ids, nameOf, statusOf, admin, onAdminSet, bus
 }
 
 function EditDatePanel({ clubId, session, onDone }) {
-  const [timeZone, setTimeZone] = useState(DEFAULT_SESSION_TZ);
+  // Edited in the session's own zone, so "7:15 PM" means what it meant when the session
+  // was created, whoever's browser is doing the editing.
+  const timeZone = session.timezone || DEFAULT_SESSION_TZ;
   const start = toDate(session.startsAt) || new Date();
   const [form, setForm] = useState(() => ({
     title: session.title || '',
-    date: dateStrInZone(start, DEFAULT_SESSION_TZ),
-    time: timeStrInZone(start, DEFAULT_SESSION_TZ),
+    date: dateStrInZone(start, timeZone),
+    time: timeStrInZone(start, timeZone),
     durationMin: String(session.durationMin || ''),
     location: session.location || '',
   }));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-
-  // A series session is edited in its series' zone, so "7:15 PM" means the same thing it
-  // meant when the series generated it. Re-derive the date/time fields once it is known.
-  useEffect(() => {
-    if (!session.seriesId) return undefined;
-    let cancelled = false;
-    getDoc(seriesDoc(clubId, session.seriesId))
-      .then((snap) => {
-        const tz = snap.exists() ? snap.data()?.timezone : '';
-        if (cancelled || !tz || tz === DEFAULT_SESSION_TZ) return;
-        setTimeZone(tz);
-        setForm((f) => ({ ...f, date: dateStrInZone(start, tz), time: timeStrInZone(start, tz) }));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-    // Only on open: `start` is derived from the session and would re-run this on every
-    // snapshot, overwriting what the admin is typing.
-  }, [clubId, session.seriesId]);
 
   const save = async () => {
     const startsAt = zonedWallTimeToDate(form.date, form.time, timeZone);
@@ -475,9 +456,11 @@ export default function SessionDetailPage() {
   const start = toDate(session.startsAt);
   const cancelled = session.status === 'cancelled';
   const label = typeMeta(session.type).label.toLowerCase();
-  // A linked player answers if they are invited, or if they already have an answer (an
-  // admin may have marked them for a session they were not invited to).
-  const canSelfRsvp = !!me && (invitedIds.includes(me.id) || statusById.has(me.id)) && !cancelled;
+  // Mirrors the self-RSVP rule in firestore.rules: invited, scheduled, not yet started.
+  // A player an admin marked for a session they were not invited to sees the answer but
+  // cannot change it — only the admin can, as the rules would refuse the write anyway.
+  const canSelfRsvp =
+    !!me && invitedIds.includes(me.id) && !cancelled && !!start && start.getTime() > Date.now();
   const winner = sessionWinner(session);
 
   const writeRsvp = async (playerId, status, via) => {

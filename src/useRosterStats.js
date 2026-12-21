@@ -14,13 +14,16 @@ const MAX_SESSIONS = 60;
 /**
  * Live players, plus `contacts` (id -> { email, phone }) when `withContacts` is true.
  *
- * Contacts are only subscribed for callers who will show them. Members may read the
- * collection, but the Roster page only prints addresses for admins, and opening the
- * listener for a spectator would just log a permission error on every public visit.
+ * Contacts are only subscribed for callers who will show them: the collection is
+ * admin-only in firestore.rules, so opening the listener for anyone else would just log a
+ * permission error on every visit. `contactsLoaded` turns true once the first contacts
+ * snapshot has arrived; until then an empty map means "not yet", not "none", and an edit
+ * form seeded from it would show blanks.
  */
 export function useRosterPlayers(clubId, withContacts) {
   const [players, setPlayers] = useState([]);
   const [contacts, setContacts] = useState(() => new Map());
+  const [contactsLoaded, setContactsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -41,23 +44,28 @@ export function useRosterPlayers(clubId, withContacts) {
   }, [clubId]);
 
   useEffect(() => {
+    setContactsLoaded(false);
     if (!clubId || !withContacts) {
       setContacts(new Map());
       return undefined;
     }
     return onSnapshot(
       playerContactsCol(clubId),
-      (snap) =>
+      (snap) => {
         setContacts(
           new Map(
             snap.docs.map((d) => [d.id, { email: d.data()?.email || '', phone: d.data()?.phone || '' }])
           )
-        ),
+        );
+        setContactsLoaded(true);
+      },
+      // Left not-loaded on a denial: the Edit button stays off rather than offering a
+      // form that would present every address as blank.
       () => setContacts(new Map())
     );
   }, [clubId, withContacts]);
 
-  return { players, contacts, loading };
+  return { players, contacts, contactsLoaded, loading };
 }
 
 /**

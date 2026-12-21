@@ -21,6 +21,11 @@ export const TYPE_META = {
   event: { label: 'Event', plural: 'Events', accent: 'rose' },
 };
 
+// The zone every club so far plays in, and the editors' default. Used whenever a series or
+// session has no `timezone`: falling back to the HOST's zone instead would make the same
+// series produce different instants in a browser and on Vercel (which runs in UTC).
+export const DEFAULT_TIMEZONE = 'America/New_York';
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIME_RE = /^(\d{1,2}):(\d{2})$/;
@@ -72,7 +77,7 @@ function partsFormatter(timeZone) {
 
 function zonedParts(date, timeZone) {
   const out = {};
-  for (const { type, value } of partsFormatter(timeZone).formatToParts(date)) {
+  for (const { type, value } of partsFormatter(timeZone || DEFAULT_TIMEZONE).formatToParts(date)) {
     if (type !== 'literal') out[type] = Number(value);
   }
   // Some engines still render midnight as 24 even with h23.
@@ -163,7 +168,9 @@ export function sessionIdFor(seriesId, dateStr) {
  * session without rewriting them, and a removed player drops off.
  *
  * `reminderHours` is copied too so the reminder cron can work from the session alone,
- * and so one-off sessions (no series) can carry their own.
+ * and so one-off sessions (no series) can carry their own. `timezone` likewise: reminders,
+ * share messages and "edit this date" all need the zone the start time was set in, and a
+ * one-off or a deleted series' leftovers have no series to ask.
  */
 export function buildSessionFromSeries(series, seriesId, dateStr) {
   return {
@@ -184,10 +191,12 @@ export function buildSessionFromSeries(series, seriesId, dateStr) {
 // Everything else on a session (status, teams, score, remindedAt) belongs to the session.
 function derivedFields(series, dateStr) {
   const invite = series.invite === 'custom' ? 'custom' : 'roster';
+  const timezone = series.timezone || DEFAULT_TIMEZONE;
   return {
     type: series.type,
     title: series.title || TYPE_META[series.type]?.label || '',
-    startsAt: zonedWallTimeToDate(dateStr, series.startTime, series.timezone),
+    startsAt: zonedWallTimeToDate(dateStr, series.startTime, timezone),
+    timezone,
     durationMin: Number(series.durationMin) || 0,
     location: series.location || '',
     invite,
@@ -245,8 +254,10 @@ function sameValue(a, b) {
  * - Missing occurrences from today (in the series' zone) to today + weeksAhead weeks are
  *   created, except ones whose start time has already passed today.
  *
- * Deleting a session doc does not delete its `rsvps` subcollection; the orphans are
- * unreachable from the UI (everything lists sessions first) and harmless.
+ * Deleting a session doc does not delete its `rsvps` subcollection, and ids are
+ * deterministic, so a date recreated later would resurrect stale answers. Every caller
+ * that applies `plan.delete` must therefore delete each session's rsvps too
+ * (AdminSessionsEditor's deleteRsvpsOf, sync-sessions' recursiveDelete).
  */
 export function planSeriesSync({ series, seriesId, existingSessions = [], now, weeksAhead = 8 }) {
   const plan = { create: [], update: [], delete: [] };
@@ -258,7 +269,7 @@ export function planSeriesSync({ series, seriesId, existingSessions = [], now, w
     return !!start && start.getTime() > nowMs;
   };
 
-  const today = dateStrInZone(now, series.timezone);
+  const today = dateStrInZone(now, series.timezone || DEFAULT_TIMEZONE);
   const windowEnd = addDays(today, weeksAhead * 7);
   const wanted =
     series.active === false ? [] : occurrencesBetween(series, today, windowEnd);

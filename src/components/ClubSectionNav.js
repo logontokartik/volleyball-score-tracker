@@ -15,6 +15,9 @@ import { useClubOptional } from '../ClubContext';
  * section that exists on desktop and not on a phone, which is the device this app is
  * actually used on.
  *
+ * My sessions is the exception the other way: the header has no room for a seventh link
+ * at 640px, so on wider screens it lives in the account menu (src/Login.js).
+ *
  * Admin rides along in the header for club admins. It started in the account menu,
  * which turned out to be somewhere nobody looked. On a phone it is the first thing in
  * More.

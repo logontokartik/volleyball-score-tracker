@@ -168,7 +168,19 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
   const [saving, setSaving] = useState({});
   const [errors, setErrors] = useState({});
   const [tournaments, setTournaments] = useState([]);
+  // Read bookkeeping for the per-session rsvp reads below. `fetched`: ids whose result has
+  // been applied. `inFlight`: ids being read right now. `generation`: bumped whenever the
+  // player or club changes, so a read started for the previous one is discarded.
   const fetched = useRef(new Set());
+  const inFlight = useRef(new Set());
+  const generation = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // Invited is decided by resolveInvitedIds with this player standing in for the roster:
   // for 'roster' sessions that means "every current club player", and this player has a
@@ -192,22 +204,33 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
 
   // A changed player (multi-entry switcher) starts from scratch.
   useEffect(() => {
+    generation.current += 1;
     fetched.current = new Set();
+    inFlight.current = new Set();
     setStatuses(new Map());
-  }, [playerId]);
+  }, [clubId, playerId]);
 
   // One rsvp doc read per relevant session, for this player only — never the whole
   // subcollection. Only ids not read yet: the sessions listener fires on every score
   // edit, and re-reading 60 docs each time would be pure waste.
+  //
+  // Deliberately NOT cancelled when `wantedKey` changes: a new session arriving mid-read
+  // re-runs this effect, and dropping the earlier results would leave those ids marked
+  // as read with no status — their buttons stuck disabled. Results are applied as long
+  // as the component is mounted and still showing the same player; ids count as fetched
+  // only once applied, and in-flight ones are not requested twice.
   const wantedKey = useMemo(
     () => [...upcoming, ...past].map((s) => s.id).join(','),
     [upcoming, past]
   );
   useEffect(() => {
-    if (!clubId || !playerId || !wantedKey) return undefined;
-    let cancelled = false;
-    const ids = wantedKey.split(',').filter((id) => !fetched.current.has(id));
-    ids.forEach((id) => fetched.current.add(id));
+    if (!clubId || !playerId || !wantedKey) return;
+    const ids = wantedKey
+      .split(',')
+      .filter((id) => !fetched.current.has(id) && !inFlight.current.has(id));
+    if (!ids.length) return;
+    const gen = generation.current;
+    ids.forEach((id) => inFlight.current.add(id));
     Promise.all(
       ids.map((id) =>
         getDoc(rsvpDoc(clubId, id, playerId))
@@ -215,7 +238,11 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
           .catch(() => [id, null])
       )
     ).then((pairs) => {
-      if (cancelled) return;
+      if (!mounted.current || gen !== generation.current) return;
+      pairs.forEach(([id]) => {
+        inFlight.current.delete(id);
+        fetched.current.add(id);
+      });
       setStatuses((prev) => {
         const next = new Map(prev);
         // Do not clobber an answer given while the read was in flight.
@@ -225,9 +252,6 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
         return next;
       });
     });
-    return () => {
-      cancelled = true;
-    };
   }, [clubId, playerId, wantedKey]);
 
   // Tournaments: `rosters` is an array of { team, playerIds } maps, which Firestore

@@ -85,8 +85,12 @@ export default function RsvpLinkPage() {
   useEffect(() => {
     let cancelled = false;
     setState('loading');
-    const qs = new URLSearchParams({ club: slug || '', token: token || '' });
-    fetch(`/api/rsvp?${qs}`)
+    // POST, not GET: a query string would put the token in the request logs.
+    fetch('/api/rsvp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'lookup', club: slug || '', token: token || '' }),
+    })
       .then(async (res) => {
         if (cancelled) return;
         if (res.status === 400 || res.status === 404) {
@@ -117,7 +121,7 @@ export default function RsvpLinkPage() {
         const res = await fetch('/api/rsvp', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ club: slug, token, sessionId, status }),
+          body: JSON.stringify({ action: 'answer', club: slug, token, sessionId, status }),
         });
         if (!res.ok) {
           const body = await res.json().catch(() => ({}));

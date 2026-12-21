@@ -166,7 +166,7 @@ export function useSessionRsvps(clubId, sessionId) {
 
 /**
  * The club's public player list, live. Contacts are deliberately not read here (they are
- * members-only, see TeamsView's useClubPlayers); session pages only need names, ids and
+ * admin-only, see firestore.rules); session pages only need names, ids and
  * the `uid` link that says which roster entry is the signed-in account.
  */
 export function useClubPlayerList(clubId) {

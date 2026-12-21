@@ -1,10 +1,14 @@
 /**
  * Vercel Function: the RSVP magic link, for players who never sign in.
  *
- *   GET  /api/rsvp?club=<clubId|slug>&token=<token>
+ *   POST /api/rsvp  { action:'lookup', club:<clubId|slug>, token }
  *        -> { club:{name,slug}, player:{id,name}, sessions:[{ id, type, title, startsAt,
  *             location, status, cancelReason, myStatus, counts:{in,out} }] }
- *   POST /api/rsvp  { club, token, sessionId, status:'in'|'out' }  -> { ok, status }
+ *   POST /api/rsvp  { action:'answer', club, token, sessionId, status:'in'|'out' }
+ *        -> { ok, status }
+ *
+ * POST only, the lookup included: a token in a GET query string would be written to
+ * Vercel's request logs, and holding the token is answering as that player.
  *
  * ## The token is the authorisation
  *
@@ -30,15 +34,20 @@
  */
 
 import { resolveInvitedIds, rsvpCounts } from '../src/sessionUtils.js';
-import { maskToken, parseRsvpAnswer, parseRsvpLookup } from '../src/rsvpValidation.js';
+import { maskToken, parseRsvpRequest } from '../src/rsvpValidation.js';
 
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'volleyball-score-tracker';
 const WINDOW_DAYS = 28;
+// Returned to the player, after the invite filter.
 const MAX_SESSIONS = 30;
+// Read from Firestore, before it. The filter runs in memory (invitation is not queryable
+// for 'roster' sessions), so fetching only MAX_SESSIONS would let a busy club's sessions
+// the player is NOT invited to crowd out ones they are.
+const MAX_SCANNED = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Enumerating 192-bit tokens is hopeless regardless; the limit is about cost — each GET
-// fans out to up to 30 small reads — and about a leaked link being hammered.
+// Enumerating 192-bit tokens is hopeless regardless; the limit is about cost — each
+// lookup fans out to up to 30 small reads — and about a leaked link being hammered.
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 60; // per IP per window
 const rateLimiter = new Map();
@@ -138,7 +147,7 @@ function isInvited(session, playerId) {
 
 const toIso = (ts) => (ts && typeof ts.toDate === 'function' ? ts.toDate().toISOString() : null);
 
-async function handleGet(parsed, db, Timestamp) {
+async function handleLookup(parsed, db, Timestamp) {
   const resolved = await resolveToken(db, parsed.club, parsed.token);
   if (resolved instanceof Response) return resolved;
   const { clubSnap, playerId, playerName } = resolved;
@@ -150,10 +159,10 @@ async function handleGet(parsed, db, Timestamp) {
     .where('startsAt', '>=', Timestamp.fromDate(now))
     .where('startsAt', '<=', Timestamp.fromDate(new Date(now.getTime() + WINDOW_DAYS * DAY_MS)))
     .orderBy('startsAt')
-    .limit(MAX_SESSIONS)
+    .limit(MAX_SCANNED)
     .get();
 
-  const mine = sessionsSnap.docs.filter((d) => isInvited(d.data(), playerId));
+  const mine = sessionsSnap.docs.filter((d) => isInvited(d.data(), playerId)).slice(0, MAX_SESSIONS);
   // RSVPs per session in parallel; each subcollection is one small read of a few docs.
   const sessions = await Promise.all(
     mine.map(async (d) => {
@@ -182,7 +191,7 @@ async function handleGet(parsed, db, Timestamp) {
   });
 }
 
-async function handlePost(parsed, db, FieldValue) {
+async function handleAnswer(parsed, db, FieldValue) {
   const resolved = await resolveToken(db, parsed.club, parsed.token);
   if (resolved instanceof Response) return resolved;
   const { clubSnap, playerId } = resolved;
@@ -219,9 +228,7 @@ async function handlePost(parsed, db, FieldValue) {
 
 export default {
   async fetch(request) {
-    if (request.method !== 'GET' && request.method !== 'POST') {
-      return json({ error: 'Use GET or POST.' }, 405);
-    }
+    if (request.method !== 'POST') return json({ error: 'Use POST.' }, 405);
 
     const ip =
       request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
@@ -231,22 +238,13 @@ export default {
 
     // Parse and validate before touching firebase-admin, so junk never costs a cold
     // Admin SDK init or a read.
-    let parsed;
-    if (request.method === 'POST') {
-      let body;
-      try {
-        body = await request.json();
-      } catch {
-        return json({ error: 'Malformed request body.' }, 400);
-      }
-      parsed = parseRsvpAnswer(body);
-    } else {
-      const url = new URL(request.url);
-      parsed = parseRsvpLookup({
-        club: url.searchParams.get('club'),
-        token: url.searchParams.get('token'),
-      });
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ error: 'Malformed request body.' }, 400);
     }
+    const parsed = parseRsvpRequest(body);
     if (parsed.error) return json({ error: parsed.error }, 400);
 
     let admin;
@@ -258,9 +256,9 @@ export default {
     }
 
     try {
-      return request.method === 'GET'
-        ? await handleGet(parsed, admin.db, admin.Timestamp)
-        : await handlePost(parsed, admin.db, admin.FieldValue);
+      return parsed.action === 'lookup'
+        ? await handleLookup(parsed, admin.db, admin.Timestamp)
+        : await handleAnswer(parsed, admin.db, admin.FieldValue);
     } catch (err) {
       console.error('[rsvp] failed:', err);
       return json({ error: 'Something went wrong. Try again shortly.' }, 500);

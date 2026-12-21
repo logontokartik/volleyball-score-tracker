@@ -44,7 +44,7 @@ export const requestDoc = (clubId, uid, database = db) =>
   doc(database, 'clubs', clubId, 'requests', uid);
 
 // The club's player database. `players` is public — it is what the Teams tab shows —
-// and `playerContacts` is club-only, keyed by the same id. See firestore.rules for why
+// and `playerContacts` is club-admin-only, keyed by the same id. See firestore.rules for why
 // the two are separate rather than one document with a mixed audience.
 export const playersCol = (clubId, database = db) =>
   collection(database, 'clubs', clubId, 'players');

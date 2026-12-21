@@ -15,8 +15,8 @@ collection-group queries the UI depends on.
 
 It also covers the player database, where the interesting rule is the split: a player's
 name and position are world-readable (the Teams tab is a public page) while their email
-address, in the parallel `playerContacts` collection, is club-members-only. Both are
-admin-write, as is the `rosters` field on the tournament — the test that a scorer cannot
+address and phone, in the parallel `playerContacts` collection, are club-admin-only (not
+scorers: nothing a scorer does needs them). Both are admin-write, as is the `rosters` field on the tournament — the test that a scorer cannot
 write `rosters` is the one that fails if `scorerFieldsOnly()` is ever widened.
 
 > A scorer's roster-write attempts deliberately store a **different** value from the one
@@ -56,7 +56,7 @@ cd firestore-tests && npm init -y && npm pkg set type=module \
 
 E=./firestore-tests/node_modules/.bin/firebase
 
-# Rules — 218 tests
+# Rules — 227 tests
 $E emulators:exec --only firestore --project demo-clubs \
   "RULES_FILE=$PWD/firestore.rules node firestore-tests/rules.test.mjs"
 

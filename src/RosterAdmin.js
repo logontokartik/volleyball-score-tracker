@@ -57,23 +57,31 @@ function addToBatch(batch, clubId, clean) {
   return ref.id;
 }
 
-async function updatePlayer(clubId, playerId, clean) {
+/**
+ * Save an edit. `previous` is the contact row as the form showed it; only the private
+ * fields the admin actually changed are written. Writing all of them would let a form
+ * opened from stale (or not-yet-loaded) contacts blank out an address or a phone the
+ * admin never touched — the Edit button waits for contacts, and this is the second lock.
+ */
+async function updatePlayer(clubId, playerId, clean, previous) {
   const batch = writeBatch(db);
   batch.set(playerDoc(clubId, playerId), publicFields(clean), { merge: true });
-  if (clean.email || clean.phone) {
-    // Merged with deleteField rather than overwritten, so a field cleared in the form is
-    // really gone and anything else stored on the row later is left alone.
-    batch.set(
-      playerContactDoc(clubId, playerId),
-      {
-        email: clean.email || deleteField(),
-        phone: clean.phone || deleteField(),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-  } else {
-    batch.delete(playerContactDoc(clubId, playerId));
+  const changed = {};
+  if (clean.email !== (previous?.email || '')) changed.email = clean.email || deleteField();
+  if (clean.phone !== (previous?.phone || '')) changed.phone = clean.phone || deleteField();
+  if (Object.keys(changed).length) {
+    if (clean.email || clean.phone) {
+      // Merged with deleteField rather than overwritten, so a field cleared in the form is
+      // really gone and anything else stored on the row later is left alone.
+      batch.set(
+        playerContactDoc(clubId, playerId),
+        { ...changed, updatedAt: serverTimestamp() },
+        { merge: true }
+      );
+    } else {
+      // Both cleared: no contact document at all, as when a player is added with none.
+      batch.delete(playerContactDoc(clubId, playerId));
+    }
   }
   await batch.commit();
 }
@@ -354,7 +362,7 @@ export default function RosterAdminPanel({ clubId, players }) {
  * Per-player admin actions: Edit (in a dialog, so it works the same from a mobile row
  * and a desktop table cell), toggle Manager, Remove.
  */
-export function PlayerAdminActions({ clubId, player, contact }) {
+export function PlayerAdminActions({ clubId, player, contact, contactsLoaded }) {
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -401,7 +409,7 @@ export function PlayerAdminActions({ clubId, player, contact }) {
   };
 
   const save = async (clean) => {
-    const ok = await run(() => updatePlayer(clubId, player.id, clean));
+    const ok = await run(() => updatePlayer(clubId, player.id, clean, contact));
     if (ok) setEditing(false);
     return ok;
   };
@@ -411,7 +419,12 @@ export function PlayerAdminActions({ clubId, player, contact }) {
   return (
     <>
       <div className="flex flex-wrap items-center gap-1">
-        <button type="button" disabled={busy} onClick={() => setEditing(true)} className={linkClass}>
+        <button
+          type="button"
+          disabled={busy || !contactsLoaded}
+          onClick={() => setEditing(true)}
+          className={linkClass}
+        >
           Edit
         </button>
         <button

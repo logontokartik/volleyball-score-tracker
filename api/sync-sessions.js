@@ -1,5 +1,5 @@
 /**
- * Vercel Cron (daily) / manual: keep every active series' sessions materialised.
+ * Vercel Cron (daily) / manual: keep every series' sessions materialised.
  *
  * Saving a series in the admin UI already writes its sessions immediately; this exists to
  * roll the window forward. A series only ever has ~8 weeks of sessions on file, so without
@@ -13,6 +13,10 @@
  * series means. That module has no imports, which is what makes the cross-tree import
  * safe: Vercel's Node builder traces and bundles `../src/sessionUtils.js` like any other
  * relative import, and locally Node detects it as ESM by its syntax.
+ *
+ * Deleted sessions go through `recursiveDelete`, not a batch delete, so their `rsvps`
+ * subcollection goes with them: session ids are deterministic, and answers left behind
+ * would reappear if the same date were ever recreated.
  */
 
 import { planSeriesSync } from '../src/sessionUtils.js';
@@ -92,15 +96,19 @@ export default {
     }
 
     const now = new Date();
-    // Paused series are not visited: pausing in the admin UI already ran the plan that
-    // took their future sessions down, and there is nothing to roll forward.
-    const seriesSnap = await db.collectionGroup('series').where('active', '==', true).get();
+    // Every series, paused ones included. Pausing in the admin UI already runs the plan
+    // that takes future sessions down, but a save racing the pause (or this cron) can
+    // recreate some; visiting paused series here makes the next run clean them up. Their
+    // plan is delete-only, so the cost is one sessions query per paused series. No
+    // filter, so no index: a bare collection-group read needs none.
+    const seriesSnap = await db.collectionGroup('series').get();
 
     // Queue every write first, then commit in chunks. Sessions of different series and
     // clubs can share a batch; batches are only about the 500-write cap, not atomicity
     // across series (a half-applied run is fixed by the next one, since the plan is
     // idempotent).
     const ops = [];
+    const deletes = [];
     const perClub = {};
     const errors = [];
 
@@ -129,9 +137,7 @@ export default {
         for (const { id, data } of plan.update) {
           ops.push((batch) => batch.update(sessionsCol.doc(id), toFirestore(data, Timestamp)));
         }
-        for (const id of plan.delete) {
-          ops.push((batch) => batch.delete(sessionsCol.doc(id)));
-        }
+        for (const id of plan.delete) deletes.push(sessionsCol.doc(id));
         const tally = (perClub[clubId] ||= { series: 0, created: 0, updated: 0, deleted: 0 });
         tally.series += 1;
         tally.created += plan.create.length;
@@ -156,6 +162,19 @@ export default {
       }
     }
 
+    // Deletes run one session at a time via recursiveDelete (BulkWriter under the hood),
+    // which also removes the session's rsvps. They are few — a series only loses dates
+    // when its rule changes — so sequential is fine and keeps failures attributable.
+    for (const ref of deletes) {
+      try {
+        await db.recursiveDelete(ref);
+        committed += 1;
+      } catch (err) {
+        console.error(`[sync-sessions] delete ${ref.path} failed:`, err);
+        errors.push({ error: `delete ${ref.path}: ${err.message || err}` });
+      }
+    }
+
     const totals = Object.values(perClub).reduce(
       (acc, t) => ({
         series: acc.series + t.series,
@@ -168,7 +187,7 @@ export default {
     console.log(
       `[sync-sessions] clubs=${Object.keys(perClub).length} series=${totals.series} ` +
         `created=${totals.created} updated=${totals.updated} deleted=${totals.deleted} ` +
-        `committed=${committed}/${ops.length} errors=${errors.length}`
+        `committed=${committed}/${ops.length + deletes.length} errors=${errors.length}`
     );
 
     return json({ ok: errors.length === 0, ...totals, committed, clubs: perClub, errors }, errors.length ? 500 : 200);

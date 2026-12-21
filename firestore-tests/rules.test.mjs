@@ -237,7 +237,10 @@ await t('anyone reads a player',                 ()=>assertSucceeds(getDoc(doc(a
 // The whole reason for the second collection: an address book must not be world-readable.
 await t('player emails are NOT public',          ()=>assertFails(getDoc(doc(anon,'clubs/gvbl/playerContacts/p1'))));
 await t('outsider CANNOT read player emails',    ()=>assertFails(getDoc(doc(outsid,'clubs/gvbl/playerContacts/p1'))));
-await t('scorer reads player emails',            ()=>assertSucceeds(getDoc(doc(gScore,'clubs/gvbl/playerContacts/p1'))));
+// Admin-only: contact rows carry phones too, and nothing a scorer does needs them.
+await t('scorer CANNOT read player contacts',    ()=>assertFails(getDoc(doc(gScore,'clubs/gvbl/playerContacts/p1'))));
+await t('scorer CANNOT list player contacts',    ()=>assertFails(getDocs(collection(gScore,'clubs/gvbl/playerContacts'))));
+await t('admin lists player contacts',           ()=>assertSucceeds(getDocs(collection(gAdmin,'clubs/gvbl/playerContacts'))));
 await t('admin reads player emails',             ()=>assertSucceeds(getDoc(doc(gAdmin,'clubs/gvbl/playerContacts/p1'))));
 await t('super admin reads player emails',       ()=>assertSucceeds(getDoc(doc(superA,'clubs/gvbl/playerContacts/p1'))));
 
@@ -449,7 +452,7 @@ const SERIES = { type:'scrimmage', title:'Scrimmage', weekdays:[2], startTime:'1
   location:'Gym', timezone:'America/New_York', startDate:'2026-12-22', endDate:'', invite:'roster',
   invitedPlayerIds:[], reminderHours:24, active:true };
 const SESSION = { seriesId:'sr1', occurrenceDate:'2026-12-22', type:'scrimmage', title:'Scrimmage',
-  startsAt:new Date('2026-12-23T00:15:00Z'), durationMin:120, location:'Gym', status:'scheduled',
+  startsAt:new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), durationMin:120, location:'Gym', status:'scheduled',
   cancelReason:'', edited:false, invitedPlayerIds:['pl','pu'], lightPlayerIds:[], darkPlayerIds:[],
   score:null, remindedAt:null };
 const RSVP = (playerId, status='in', via='app') => ({ playerId, status, via, respondedAt:serverTimestamp() });
@@ -460,6 +463,12 @@ await env.withSecurityRulesDisabled(async (c) => {
   await setDoc(doc(d,'clubs/gvbl/series/sr1'), SERIES);
   await setDoc(doc(d,'clubs/gvbl/sessions/s1'), SESSION);
   await setDoc(doc(d,'clubs/gvbl/sessions/s1/rsvps/pu'), RSVP('pu','out','admin'));
+  // Self-RSVP is limited to upcoming, scheduled sessions the player is invited to.
+  await setDoc(doc(d,'clubs/gvbl/sessions/spast'), { ...SESSION, startsAt:new Date(Date.now() - 24 * 60 * 60 * 1000) });
+  await setDoc(doc(d,'clubs/gvbl/sessions/spast/rsvps/pl'), { ...RSVP('pl','in'), uid:'lk' });
+  await setDoc(doc(d,'clubs/gvbl/sessions/scanc'), { ...SESSION, status:'cancelled' });
+  await setDoc(doc(d,'clubs/gvbl/sessions/scustom'), { ...SESSION, invite:'custom', invitedPlayerIds:['pu'] });
+  await setDoc(doc(d,'clubs/gvbl/sessions/sroster'), { ...SESSION, invite:'roster', invitedPlayerIds:[] });
   await setDoc(doc(d,'clubs/gvbl/rsvpTokens/rtok'), { playerId:'pu' });
   await setDoc(doc(d,'clubs/other/series/osr'), SERIES);
   await setDoc(doc(d,'clubs/other/sessions/os1'), SESSION);
@@ -517,6 +526,20 @@ await t('linked player CANNOT answer in another club',
   ()=>assertFails(setDoc(doc(linked,'clubs/other/sessions/os1/rsvps/pl'), RSVP('pl','in'))));
 await t('linked player CANNOT edit the session', ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/sessions/s1'), { score:{ light:3, dark:3 } })));
 await t('linked player withdraws their rsvp',    ()=>assertSucceeds(deleteDoc(doc(linked,'clubs/gvbl/sessions/s1/rsvps/pl'))));
+await t('linked player answers a whole-roster session',
+  ()=>assertSucceeds(setDoc(doc(linked,'clubs/gvbl/sessions/sroster/rsvps/pl'), RSVP('pl','in'))));
+await t('linked player CANNOT answer a past session',
+  ()=>assertFails(setDoc(doc(linked,'clubs/gvbl/sessions/spast/rsvps/pl'), { ...RSVP('pl','out'), uid:'lk' })));
+await t('linked player CANNOT withdraw from a past session',
+  ()=>assertFails(deleteDoc(doc(linked,'clubs/gvbl/sessions/spast/rsvps/pl'))));
+await t('linked player CANNOT answer a cancelled session',
+  ()=>assertFails(setDoc(doc(linked,'clubs/gvbl/sessions/scanc/rsvps/pl'), RSVP('pl','in'))));
+await t('linked player CANNOT join a custom list they are not on',
+  ()=>assertFails(setDoc(doc(linked,'clubs/gvbl/sessions/scustom/rsvps/pl'), RSVP('pl','in'))));
+await t('linked player CANNOT answer a session that does not exist',
+  ()=>assertFails(setDoc(doc(linked,'clubs/gvbl/sessions/nope/rsvps/pl'), RSVP('pl','in'))));
+await t('admin still corrects a past rsvp',
+  ()=>assertSucceeds(setDoc(doc(gAdmin,'clubs/gvbl/sessions/spast/rsvps/pl'), RSVP('pl','out','admin'))));
 await t('unlinked user CANNOT answer for a player with no uid',
   ()=>assertFails(setDoc(doc(outsid,'clubs/gvbl/sessions/s1/rsvps/pu'), RSVP('pu','in'))));
 await t('unlinked user CANNOT answer for a linked player',
