@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { deleteDoc, doc, onSnapshot, setDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
+import { deleteField, doc, onSnapshot, setDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
 import { db } from './firebase';
 import { useClub } from './ClubContext';
 import {
@@ -433,14 +433,14 @@ export default function TeamsView({ tournament, teams, pools }) {
           },
           { merge: true }
         );
-        if (clean.email) {
-          await setDoc(playerContactDoc(clubId, playerId), {
-            email: clean.email,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await deleteDoc(playerContactDoc(clubId, playerId));
-        }
+        // Merged, and the email field deleted rather than the whole document: the contact
+        // row may also hold a phone number set from the Roster page, which this form does
+        // not show and so must not wipe.
+        await setDoc(
+          playerContactDoc(clubId, playerId),
+          { email: clean.email || deleteField(), updatedAt: serverTimestamp() },
+          { merge: true }
+        );
         setEditing(null);
       } catch (e) {
         setError(e?.message || 'Could not save that player.');
