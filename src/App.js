@@ -18,7 +18,8 @@ import SchedulePage from './SchedulePage';
 import SessionDetailPage from './SessionDetailPage';
 import RosterPage from './RosterPage';
 import ClubMorePage from './ClubMorePage';
-import MySessionsPage from './MySessionsPage';
+import MySessionsView from './MySessionsView';
+import RsvpLinkPage from './RsvpLinkPage';
 import { AuthProvider } from './AuthContext';
 import { ProfileProvider } from './ProfileContext';
 import { ClubProvider, useClub, useClubOptional } from './ClubContext';
@@ -255,13 +256,20 @@ export default function App() {
                 <Route index element={<ConsentPage />} />
               </Route>
 
+              {/* A player's personal RSVP link, from a reminder email or a WhatsApp/text an
+                  admin sent. Like the waiver link the token is the authorisation, but this
+                  page reads everything through /api/rsvp rather than Firestore, so it needs
+                  no club provider — just the header, and no bottom bar: the person holding
+                  this link usually has no account and nowhere else in the app to go. */}
+              <Route path="/c/:slug/r/:token" element={<><SiteNav /><RsvpLinkPage /></>} />
+
               <Route path="/c/:slug" element={<ClubLayout />}>
                 <Route index element={<TrackerView />} />
                 <Route path="schedule" element={<SchedulePage />} />
                 <Route path="s/:sessionId" element={<SessionDetailPage />} />
                 <Route path="roster" element={<RosterPage />} />
                 <Route path="more" element={<ClubMorePage />} />
-                <Route path="me" element={<MySessionsPage />} />
+                <Route path="me" element={<MySessionsView />} />
                 <Route path="completed" element={<CompletedTournamentsView />} />
                 <Route path="archive" element={<ArchiveHub />} />
                 <Route path="admin" element={<ClubAdminRoute />} />

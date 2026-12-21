@@ -1,0 +1,269 @@
+/**
+ * Vercel Function: the RSVP magic link, for players who never sign in.
+ *
+ *   GET  /api/rsvp?club=<clubId|slug>&token=<token>
+ *        -> { club:{name,slug}, player:{id,name}, sessions:[{ id, type, title, startsAt,
+ *             location, status, cancelReason, myStatus, counts:{in,out} }] }
+ *   POST /api/rsvp  { club, token, sessionId, status:'in'|'out' }  -> { ok, status }
+ *
+ * ## The token is the authorisation
+ *
+ * `clubs/{c}/rsvpTokens/{token}` maps an unguessable id (newConsentToken: 192 random
+ * bits) to one player. Whoever holds the link may answer In/Out for that player and
+ * nothing else. The rules give the public no read on that collection at all, so the
+ * lookup happens here with the Admin SDK — which bypasses the rules, which is why every
+ * check the rules would otherwise make is made explicitly below:
+ *
+ * - the session exists, is `scheduled`, and has not started (answers about history would
+ *   rewrite who played);
+ * - the player is invited, by the same `resolveInvitedIds` the app uses;
+ * - the write is pinned to this player's own rsvp doc with `via:'link'`.
+ *
+ * ## What is never returned
+ *
+ * Other players' names, and any contact data. The response is about the link holder
+ * only; In/Out are bare counts. A forwarded link therefore leaks one person's schedule,
+ * not the roster's phone numbers.
+ *
+ * Tokens are never logged in full (maskToken). Responses are `no-store`: a shared proxy
+ * or the browser's back/forward cache must not serve one player's page to another.
+ */
+
+import { resolveInvitedIds, rsvpCounts } from '../src/sessionUtils.js';
+import { maskToken, parseRsvpAnswer, parseRsvpLookup } from '../src/rsvpValidation.js';
+
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'volleyball-score-tracker';
+const WINDOW_DAYS = 28;
+const MAX_SESSIONS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Enumerating 192-bit tokens is hopeless regardless; the limit is about cost — each GET
+// fans out to up to 30 small reads — and about a leaked link being hammered.
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_MAX = 60; // per IP per window
+const rateLimiter = new Map();
+
+function rateLimited(ip) {
+  const now = Date.now();
+  const hits = (rateLimiter.get(ip) || []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (hits.length >= RATE_LIMIT_MAX) return true;
+  hits.push(now);
+  rateLimiter.set(ip, hits);
+  if (rateLimiter.size > 500) {
+    for (const [key, times] of rateLimiter) {
+      if (!times.some((t) => now - t < RATE_LIMIT_WINDOW_MS)) rateLimiter.delete(key);
+    }
+  }
+  return false;
+}
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+
+async function loadServiceAccount() {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (raw && raw.trim() && raw.trim() !== '{' && raw.trim().startsWith('{')) {
+    return JSON.parse(raw);
+  }
+  const rel = process.env.FIREBASE_SERVICE_ACCOUNT_PATH || './service-account.local.json';
+  const abs = path.isAbsolute(rel) ? rel : path.join(process.cwd(), rel);
+  if (!fs.existsSync(abs)) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is not set (and no service-account.local.json)');
+  }
+  return JSON.parse(fs.readFileSync(abs, 'utf8'));
+}
+
+// Lazy, as in sync-sessions: a malformed request is rejected before firebase-admin is
+// even loaded, and a missing credential is a 503 instead of a module-load crash.
+async function getAdmin() {
+  const { initializeApp, getApps, cert } = await import('firebase-admin/app');
+  const { getFirestore, Timestamp, FieldValue } = await import('firebase-admin/firestore');
+  if (!getApps().length) {
+    const cred = await loadServiceAccount();
+    initializeApp({ credential: cert(cred), projectId: FIREBASE_PROJECT_ID || cred.project_id });
+  }
+  return { db: getFirestore(), Timestamp, FieldValue };
+}
+
+/**
+ * Accept a club id or a slug. The link the player holds carries the slug (it is what the
+ * page URL has), while app callers know the id; trying the id first costs one read when
+ * it is a slug, and the two namespaces cannot collide in practice (slugs are
+ * human-readable, ids are random).
+ */
+async function resolveClub(db, ref) {
+  const clubSnap = await db.collection('clubs').doc(ref).get();
+  if (clubSnap.exists) return clubSnap;
+  const slugSnap = await db.collection('slugs').doc(ref).get();
+  const clubId = slugSnap.exists ? slugSnap.get('clubId') : null;
+  if (typeof clubId !== 'string' || !clubId) return null;
+  const viaSlug = await db.collection('clubs').doc(clubId).get();
+  return viaSlug.exists ? viaSlug : null;
+}
+
+/**
+ * Token -> { clubSnap, playerId, playerName }, or a Response to return as-is.
+ *
+ * A token whose player has since been removed from the roster is treated as dead: the
+ * link should stop working the moment the person is no longer in the club, without an
+ * admin having to remember to revoke it.
+ */
+async function resolveToken(db, club, token) {
+  const clubSnap = await resolveClub(db, club);
+  if (!clubSnap) return json({ error: 'This link is not valid.' }, 404);
+  const tokenSnap = await clubSnap.ref.collection('rsvpTokens').doc(token).get();
+  const playerId = tokenSnap.exists ? tokenSnap.get('playerId') : null;
+  if (typeof playerId !== 'string' || !playerId) {
+    return json({ error: 'This link is not valid.' }, 404);
+  }
+  const playerSnap = await clubSnap.ref.collection('players').doc(playerId).get();
+  if (!playerSnap.exists) return json({ error: 'This link is not valid.' }, 404);
+  return { clubSnap, playerId, playerName: String(playerSnap.get('name') || '') };
+}
+
+/**
+ * Whether `playerId` is invited to `session`. Passing just this player as "the roster" is
+ * deliberate and exact: for 'roster' sessions resolveInvitedIds means "every current club
+ * player", and resolveToken has already established that this player has a player doc,
+ * so membership of the full roster is known without reading the whole collection.
+ */
+function isInvited(session, playerId) {
+  return resolveInvitedIds(session, [playerId]).includes(playerId);
+}
+
+const toIso = (ts) => (ts && typeof ts.toDate === 'function' ? ts.toDate().toISOString() : null);
+
+async function handleGet(parsed, db, Timestamp) {
+  const resolved = await resolveToken(db, parsed.club, parsed.token);
+  if (resolved instanceof Response) return resolved;
+  const { clubSnap, playerId, playerName } = resolved;
+
+  const now = new Date();
+  // A single range on one field orders by that field without a composite index.
+  const sessionsSnap = await clubSnap.ref
+    .collection('sessions')
+    .where('startsAt', '>=', Timestamp.fromDate(now))
+    .where('startsAt', '<=', Timestamp.fromDate(new Date(now.getTime() + WINDOW_DAYS * DAY_MS)))
+    .orderBy('startsAt')
+    .limit(MAX_SESSIONS)
+    .get();
+
+  const mine = sessionsSnap.docs.filter((d) => isInvited(d.data(), playerId));
+  // RSVPs per session in parallel; each subcollection is one small read of a few docs.
+  const sessions = await Promise.all(
+    mine.map(async (d) => {
+      const s = d.data();
+      const rsvpSnap = await d.ref.collection('rsvps').get();
+      const rsvps = rsvpSnap.docs.map((r) => ({ playerId: r.id, status: r.get('status') }));
+      const counts = rsvpCounts({ rsvps });
+      return {
+        id: d.id,
+        type: s.type || '',
+        title: s.title || '',
+        startsAt: toIso(s.startsAt),
+        location: s.location || '',
+        status: s.status === 'cancelled' ? 'cancelled' : 'scheduled',
+        cancelReason: s.status === 'cancelled' ? s.cancelReason || '' : '',
+        myStatus: rsvps.find((r) => r.playerId === playerId)?.status || null,
+        counts: { in: counts.in, out: counts.out },
+      };
+    })
+  );
+
+  return json({
+    club: { name: String(clubSnap.get('name') || ''), slug: String(clubSnap.get('slug') || '') },
+    player: { id: playerId, name: playerName },
+    sessions,
+  });
+}
+
+async function handlePost(parsed, db, FieldValue) {
+  const resolved = await resolveToken(db, parsed.club, parsed.token);
+  if (resolved instanceof Response) return resolved;
+  const { clubSnap, playerId } = resolved;
+
+  const sessionRef = clubSnap.ref.collection('sessions').doc(parsed.sessionId);
+  const sessionSnap = await sessionRef.get();
+  if (!sessionSnap.exists) return json({ error: 'That session no longer exists.' }, 404);
+  const session = sessionSnap.data();
+  if (session.status !== 'scheduled') {
+    return json({ error: 'That session has been cancelled.' }, 409);
+  }
+  const startsAt = session.startsAt?.toDate?.();
+  if (!startsAt || startsAt.getTime() <= Date.now()) {
+    return json({ error: 'That session has already started.' }, 409);
+  }
+  if (!isInvited(session, playerId)) {
+    return json({ error: 'You are not on the list for that session.' }, 403);
+  }
+
+  // `set` without merge: the doc is exactly these fields, so a previous in-app answer's
+  // `uid` does not linger on what is now a link answer.
+  await sessionRef.collection('rsvps').doc(playerId).set({
+    playerId,
+    status: parsed.status,
+    via: 'link',
+    respondedAt: FieldValue.serverTimestamp(),
+  });
+  console.log(
+    `[rsvp] club=${clubSnap.id} session=${parsed.sessionId} token=${maskToken(parsed.token)} ` +
+      `status=${parsed.status}`
+  );
+  return json({ ok: true, status: parsed.status });
+}
+
+export default {
+  async fetch(request) {
+    if (request.method !== 'GET' && request.method !== 'POST') {
+      return json({ error: 'Use GET or POST.' }, 405);
+    }
+
+    const ip =
+      request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
+      request.headers.get('x-real-ip') ||
+      'unknown';
+    if (rateLimited(ip)) return json({ error: 'Too many requests — give it a minute.' }, 429);
+
+    // Parse and validate before touching firebase-admin, so junk never costs a cold
+    // Admin SDK init or a read.
+    let parsed;
+    if (request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'Malformed request body.' }, 400);
+      }
+      parsed = parseRsvpAnswer(body);
+    } else {
+      const url = new URL(request.url);
+      parsed = parseRsvpLookup({
+        club: url.searchParams.get('club'),
+        token: url.searchParams.get('token'),
+      });
+    }
+    if (parsed.error) return json({ error: parsed.error }, 400);
+
+    let admin;
+    try {
+      admin = await getAdmin();
+    } catch (err) {
+      console.error('[rsvp] admin init failed:', err.message);
+      return json({ error: 'RSVP is not configured on this deployment.' }, 503);
+    }
+
+    try {
+      return request.method === 'GET'
+        ? await handleGet(parsed, admin.db, admin.Timestamp)
+        : await handlePost(parsed, admin.db, admin.FieldValue);
+    } catch (err) {
+      console.error('[rsvp] failed:', err);
+      return json({ error: 'Something went wrong. Try again shortly.' }, 500);
+    }
+  },
+};

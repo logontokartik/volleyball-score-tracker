@@ -5,6 +5,8 @@
 // a phone, a table from sm up. Admins get add/bulk/edit/remove on the same page rather
 // than a separate admin screen, because the roster IS the thing they are editing.
 import React, { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { useAuth } from './AuthContext';
 import { useClub } from './ClubContext';
 import RosterAdminPanel, { PlayerAdminActions } from './RosterAdmin';
 import { GP_WINDOW_DAYS, useRosterPlayers, useRosterStats } from './useRosterStats';
@@ -65,7 +67,8 @@ function ContactLine({ contact }) {
 }
 
 export default function RosterPage() {
-  const { clubId, club, isClubAdmin } = useClub();
+  const { clubId, club, slug, isClubAdmin } = useClub();
+  const { user } = useAuth();
   const { players, contacts, loading } = useRosterPlayers(clubId, isClubAdmin);
   const { gpById, loading: statsLoading } = useRosterStats(clubId);
   const [search, setSearch] = useState('');
@@ -83,6 +86,11 @@ export default function RosterPage() {
 
   // A dash while loading rather than 0: "0 sessions" is a claim about the player, and it
   // would be briefly false for everyone on every page load.
+  // `uid` is on the public player docs already loaded here, so knowing whether this
+  // account is linked costs nothing extra. Hidden until players load, or every signed-in
+  // player would see the banner flash on each visit.
+  const showLinkBanner = !!user && !loading && !players.some((p) => p.uid === user.uid);
+
   const gp = (id) => (statsLoading ? '—' : gpById.get(id) || 0);
   const position = (p) => p.position || 'ANY';
 
@@ -100,6 +108,16 @@ export default function RosterPage() {
             the last {GP_WINDOW_DAYS} days
           </p>
         </header>
+
+        {showLinkBanner && (
+          <Link
+            to={`/c/${slug}/me`}
+            className="flex min-h-[44px] items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-sm text-amber-100 hover:bg-amber-500/15"
+          >
+            <span>On this roster? Link your account to answer In/Out and see your history.</span>
+            <span className="shrink-0 font-bold text-amber-300">Link my account →</span>
+          </Link>
+        )}
 
         {isClubAdmin && <RosterAdminPanel clubId={clubId} players={players} />}
 
