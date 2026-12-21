@@ -69,6 +69,36 @@ export const consentsCol = (clubId, database = db) =>
 export const consentDoc = (clubId, token, database = db) =>
   doc(database, 'clubs', clubId, 'consents', token);
 
+// Recurring sessions. A series is the rule ("Scrimmage, Tuesdays 7:15 PM"); sessions are
+// its dated occurrences, materialised as real documents so a single date can be edited,
+// cancelled or scored without touching the rule. Occurrence ids are deterministic
+// (`${seriesId}_${YYYYMMDD}`, see sessionUtils) so regenerating a series is idempotent.
+export const seriesCol = (clubId, database = db) =>
+  collection(database, 'clubs', clubId, 'series');
+export const seriesDoc = (clubId, seriesId, database = db) =>
+  doc(database, 'clubs', clubId, 'series', seriesId);
+
+export const sessionsCol = (clubId, database = db) =>
+  collection(database, 'clubs', clubId, 'sessions');
+export const sessionDoc = (clubId, sessionId, database = db) =>
+  doc(database, 'clubs', clubId, 'sessions', sessionId);
+
+// RSVPs are keyed by PLAYER id, not uid: most players never sign in and answer through a
+// magic link, so the player is the only identity every RSVP path shares. Keying by it
+// also makes answering twice an overwrite rather than a duplicate.
+export const rsvpsCol = (clubId, sessionId, database = db) =>
+  collection(database, 'clubs', clubId, 'sessions', sessionId, 'rsvps');
+export const rsvpDoc = (clubId, sessionId, playerId, database = db) =>
+  doc(database, 'clubs', clubId, 'sessions', sessionId, 'rsvps', playerId);
+
+// Personal RSVP magic links. Like consent tokens, the id IS the authorisation, so it comes
+// from newConsentToken() and is never derived from the player. Unlike consent tokens the
+// public cannot even `get` one — /api/rsvp resolves them with the Admin SDK.
+export const rsvpTokensCol = (clubId, database = db) =>
+  collection(database, 'clubs', clubId, 'rsvpTokens');
+export const rsvpTokenDoc = (clubId, token, database = db) =>
+  doc(database, 'clubs', clubId, 'rsvpTokens', token);
+
 // One snapshot document per club, so the archive can be replaced atomically.
 export const archiveSnapshotDoc = (clubId, database = db) =>
   doc(database, 'clubs', clubId, 'archive', 'snapshot');
