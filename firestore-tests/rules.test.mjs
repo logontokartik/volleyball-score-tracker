@@ -1,6 +1,6 @@
 import fs from 'fs';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, writeBatch, collectionGroup, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
+import { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, deleteField, writeBatch, collectionGroup, query, where, getDocs, orderBy, startAt, endAt, limit, serverTimestamp } from 'firebase/firestore';
 
 const env = await initializeTestEnvironment({
   projectId: 'demo-clubs',
@@ -572,6 +572,65 @@ await t('admin deletes an rsvp token',           ()=>assertSucceeds(deleteDoc(do
 await t('gvbl admin CANNOT read other club rsvp tokens',
   ()=>assertFails(getDoc(doc(gAdmin,'clubs/other/rsvpTokens/otok'))));
 await t('super admin reads any rsvp token',      ()=>assertSucceeds(getDoc(doc(superA,'clubs/other/rsvpTokens/otok'))));
+
+console.log('\n--- roster: add from a public profile, and leaving a roster ---');
+// `pleave` is linked to `lk` (the account `linked` above). `pother` is linked to someone
+// else. Each denial below changes something that is really different from what is stored
+// — an identical write affects no keys and would pass hasOnly() vacuously.
+await env.withSecurityRulesDisabled(async (c) => {
+  const d = c.firestore();
+  await setDoc(doc(d,'clubs/gvbl/players/pleave'), { name:'Leo', nameLower:'leo', position:'Setter', uid:'lk', profileLinked:true, isManager:false });
+  await setDoc(doc(d,'clubs/gvbl/players/pother'), { name:'Ola', nameLower:'ola', uid:'someone', profileLinked:true, isManager:false });
+  await setDoc(doc(d,'profiles/pubu'), { displayName:'Sam Public', displayNameLower:'sam public', isPublic:true, lookingForPickup:false, state:'MA', skillLevel:'', positions:['Libero'] });
+  await setDoc(doc(d,'profiles/privu'), { displayName:'Sam Private', displayNameLower:'sam private', isPublic:false, lookingForPickup:false, state:'MA', skillLevel:'' });
+});
+const FROM_PROFILE = { name:'Sam Public', nameLower:'sam public', position:'Libero', uid:'pubu', photoURL:null, profileLinked:true, isManager:false };
+const LEAVE = { uid:deleteField(), profileLinked:deleteField(), leftAt:serverTimestamp() };
+
+await t('admin searches public profiles by name prefix',
+  ()=>assertSucceeds(getDocs(query(collection(gAdmin,'profiles'), where('isPublic','==',true), orderBy('displayNameLower'), startAt('sam'), endAt('sam'), limit(8)))));
+await t('profile search without isPublic is refused (would reach private drafts)',
+  ()=>assertFails(getDocs(query(collection(gAdmin,'profiles'), orderBy('displayNameLower'), startAt('sam'), endAt('sam')))));
+await t('admin adds a player linked to a profile account',
+  ()=>assertSucceeds(setDoc(doc(gAdmin,'clubs/gvbl/players/pfrom'), FROM_PROFILE)));
+await t('scorer CANNOT add a player from a profile',
+  ()=>assertFails(setDoc(doc(gScore,'clubs/gvbl/players/pfrom2'), FROM_PROFILE)));
+await t('other club admin CANNOT add a player here',
+  ()=>assertFails(setDoc(doc(ctx('zz','z@example.com'),'clubs/gvbl/players/pfrom3'), FROM_PROFILE)));
+
+await t('another user CANNOT unlink a player linked to someone else',
+  ()=>assertFails(updateDoc(doc(outsid,'clubs/gvbl/players/pleave'), LEAVE)));
+await t('signed out CANNOT unlink a player',
+  ()=>assertFails(updateDoc(doc(anon,'clubs/gvbl/players/pleave'), LEAVE)));
+await t('linked user CANNOT rename while leaving',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { ...LEAVE, name:'Leo 2' })));
+await t('linked user CANNOT make themselves manager while leaving',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { ...LEAVE, isManager:true })));
+await t('linked user CANNOT make themselves manager',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { isManager:true })));
+await t('linked user CANNOT hand the entry to another uid',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { uid:'out' })));
+await t('linked user CANNOT stamp leftAt and stay linked',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { leftAt:serverTimestamp() })));
+await t('linked user CANNOT backdate leftAt',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { uid:deleteField(), leftAt:new Date('2020-01-01T00:00:00Z') })));
+await t('linked user CANNOT delete the entry',
+  ()=>assertFails(deleteDoc(doc(linked,'clubs/gvbl/players/pleave'))));
+await t('linked user CANNOT unlink a different linked entry',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pother'), LEAVE)));
+await t('linked user leaves the roster (unlinks themselves)',
+  ()=>assertSucceeds(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), LEAVE)));
+await t('...and the entry is kept, unlinked',
+  async ()=>{ const s = await getDoc(doc(anon,'clubs/gvbl/players/pleave'));
+    if (!s.exists() || 'uid' in s.data() || 'profileLinked' in s.data() || s.data().name !== 'Leo') throw new Error('entry not kept as expected'); });
+await t('...and they CANNOT link themselves back',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pleave'), { uid:'lk' })));
+await t('unlinked user CANNOT set uid with a leave-shaped write',
+  ()=>assertFails(updateDoc(doc(outsid,'clubs/gvbl/players/pu'), { uid:'out', leftAt:serverTimestamp() })));
+await t('unlinked user CANNOT stamp leftAt on an unlinked entry',
+  ()=>assertFails(updateDoc(doc(outsid,'clubs/gvbl/players/pu'), { leftAt:serverTimestamp() })));
+await t('admin can still relink a left entry',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/players/pleave'), { uid:'lk' })));
 
 await env.cleanup();
 console.log(`\n${pass} passed, ${fail} failed`);

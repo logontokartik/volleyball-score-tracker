@@ -40,7 +40,10 @@
  * ## Recipients and links
  *
  * Every invited player (resolveInvitedIds, the same rule as the app) with an address in
- * `playerContacts` — answered or not; the copy differs (src/reminderMessages.js). Players
+ * `playerContacts` — answered or not; the copy differs (src/reminderMessages.js). A player
+ * with no contact address but a linked account (`players/{id}.uid` — typically someone
+ * an admin added from their public profile) is mailed at `users/{uid}.email` instead.
+ * That address is read here and nowhere else: the club never sees it. Players
  * whose roster entry is gone are skipped: /api/rsvp treats their tokens as dead anyway.
  * A player with no rsvpTokens doc gets one minted here (same shape as the admin UI's
  * ensureRsvpToken), and the link is APP_BASE_URL + rsvpPath — configuration, never the
@@ -174,6 +177,11 @@ async function clubContext(clubRef, cache) {
     name: String(clubSnap.get('name') || ''),
     slug: String(clubSnap.get('slug') || clubRef.id),
     nameById: new Map(playersSnap.docs.map((d) => [d.id, String(d.get('name') || '')])),
+    uidById: new Map(
+      playersSnap.docs
+        .filter((d) => typeof d.get('uid') === 'string' && d.get('uid'))
+        .map((d) => [d.id, d.get('uid')])
+    ),
     tokenByPlayer,
   };
   cache.set(clubRef.id, ctx);
@@ -213,15 +221,31 @@ async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun }
   const timeZone = session.timezone || DEFAULT_TZ;
   const statusById = new Map(rsvpSnap.docs.map((d) => [d.id, d.get('status')]));
 
-  const emails = [];
-  let noEmail = 0;
+  // The club's own address wins when it has one: the admin chose it for this player. The
+  // account address is only the fallback, read in one batch for everyone who needs it.
+  const addressById = new Map();
+  const needAccount = [];
   for (const snap of contactSnaps) {
     const email = String((snap.exists && snap.get('email')) || '').trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) {
+    if (EMAIL_RE.test(email)) addressById.set(snap.id, email);
+    else if (ctx.uidById.has(snap.id)) needAccount.push(snap.id);
+  }
+  if (needAccount.length) {
+    const userSnaps = await db.getAll(...needAccount.map((id) => db.collection('users').doc(ctx.uidById.get(id))));
+    userSnaps.forEach((u, i) => {
+      const email = String((u.exists && u.get('email')) || '').trim().toLowerCase();
+      if (EMAIL_RE.test(email)) addressById.set(needAccount[i], email);
+    });
+  }
+
+  const emails = [];
+  let noEmail = 0;
+  for (const playerId of invited) {
+    const email = addressById.get(playerId);
+    if (!email) {
       noEmail += 1;
       continue;
     }
-    const playerId = snap.id;
     if (dryRun) {
       emails.push({ to: email });
       continue;

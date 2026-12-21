@@ -105,3 +105,7 @@ export const archiveSnapshotDoc = (clubId, database = db) =>
 
 export const slugDoc = (slug, database = db) => doc(database, 'slugs', slug);
 export const userDoc = (uid, database = db) => doc(database, 'users', uid);
+
+// Community profiles sit above clubs (one per account, keyed by uid). Here so the roster's
+// "add from a public profile" search goes through the same module as every club path.
+export const profilesCol = (database = db) => collection(database, 'profiles');

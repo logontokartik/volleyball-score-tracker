@@ -316,7 +316,33 @@ service cloud.firestore {
       // jersey number goes in players.
       match /players/{playerId} {
         allow read: if true;
+        // Admins write everything, `uid` included: adding a player from a public
+        // VolleyScores profile links the account at once (decided 2026-12-21: add and
+        // notify, with the way off the roster below).
         allow write: if isClubAdmin(clubId);
+        // "Leave this roster": the account linked to an entry may UNLINK itself, and do
+        // nothing else. The shape is the whole rule —
+        //   * only while `uid` is this account, so nobody unlinks someone else;
+        //   * only `uid`, `profileLinked` and `leftAt` may change, so name, position,
+        //     isManager and the rest stay the club's;
+        //   * the result has no `uid` at all, so this can never LINK — not to yourself on
+        //     an unlinked entry, not by swapping in another uid. Linking stays with admins
+        //     and /api/link-player; without this, the self-RSVP rule below would let
+        //     anyone claim any roster spot;
+        //   * `profileLinked` can only go away (or be false), and `leftAt` can only be
+        //     the server's clock.
+        // The entry itself is kept: the club's record of who played is history, not
+        // membership, and deleting it is an admin's call.
+        allow update: if signedIn()
+          && 'uid' in resource.data
+          && resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['uid', 'profileLinked', 'leftAt'])
+          && !('uid' in request.resource.data)
+          && (!('profileLinked' in request.resource.data)
+              || request.resource.data.profileLinked == false)
+          && (!('leftAt' in request.resource.data)
+              || request.resource.data.leftAt == request.time);
       }
       // Keyed by the SAME player id, so a contact row is worthless on its own: without
       // the public document it is an email with no name attached to it.

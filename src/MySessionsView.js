@@ -5,12 +5,15 @@
 //
 // Identity here is the roster entry, not the account: everything (RSVPs, Light/Dark,
 // tournament rosters) is keyed by player id, and the account only reaches it through
-// `players/{id}.uid`, which /api/link-player sets after a verified-email match. So the
-// page is in two states — not linked yet (offer to link) and linked (show the history).
+// `players/{id}.uid`, which /api/link-player sets after a verified-email match (or an
+// admin sets when adding the player from their public profile). So the page is in two
+// states — not linked yet (offer to link) and linked (show the history, and a way to
+// leave the roster).
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Timestamp,
+  deleteField,
   getDoc,
   getDocs,
   onSnapshot,
@@ -18,17 +21,20 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { useAuth } from './AuthContext';
 import { useClub } from './ClubContext';
-import { playersCol, rsvpDoc, sessionsCol, tournamentsCol } from './clubPaths';
+import { playerDoc, playersCol, rsvpDoc, sessionsCol, tournamentsCol } from './clubPaths';
 import { TYPE_META, resolveInvitedIds, toDate } from './sessionUtils';
 import { rosteredPlayerIds } from './playerUtils';
 import { TYPE_BADGE, formatSessionWhen, playedSession, sideFor } from './rsvpHelpers';
 import InOutButtons from './components/InOutButtons';
+import ConfirmDialog from './components/ConfirmDialog';
 import {
   cardQuiet,
+  ghostButtonClass,
   pageGlow,
   pageInnerNarrow,
   pageShell,
@@ -458,11 +464,81 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
   );
 }
 
+/**
+ * "Leave this roster": the account lets go of the roster entry. This is the one write a
+ * non-admin may make to players/, and firestore.rules holds it to exactly this shape —
+ * `uid` removed (never set), `profileLinked` removed, `leftAt` stamped, nothing else. The
+ * entry itself stays: the club keeps its record of who played which session, and an
+ * admin can remove the name if that is wanted too. It is also the way out the
+ * "you were added" email points to, for someone added from their public profile.
+ */
+function LeaveRoster({ clubId, clubName, player, onLeft }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const leave = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await updateDoc(playerDoc(clubId, player.id), {
+        uid: deleteField(),
+        profileLinked: deleteField(),
+        leftAt: serverTimestamp(),
+      });
+      setOpen(false);
+      onLeft(player.name);
+    } catch (err) {
+      setError(
+        err?.code === 'permission-denied'
+          ? 'This roster entry is no longer linked to your account.'
+          : 'Could not leave the roster. Try again.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="border-t border-slate-800 pt-4">
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className={`${ghostButtonClass} text-sm text-rose-300 hover:text-rose-200`}
+      >
+        Leave this roster
+      </button>
+      {error && <p className="mt-2 text-sm text-rose-300">{error}</p>}
+      <ConfirmDialog
+        open={open}
+        title={`Leave the ${clubName} roster?`}
+        confirmLabel="Leave roster"
+        busyLabel="Leaving…"
+        busy={busy}
+        onConfirm={leave}
+        onCancel={() => setOpen(false)}
+      >
+        <p>
+          Your account is disconnected from {player.name}. You will stop getting reminders
+          and cannot answer In/Out for this club.
+        </p>
+        <p>
+          The club keeps its record of the sessions you played. To have your name taken off
+          the roster too, ask a club admin.
+        </p>
+      </ConfirmDialog>
+    </section>
+  );
+}
+
 export default function MySessionsView() {
   const { user, loading: authLoading, signIn, error: authError } = useAuth();
   const { clubId, club, slug } = useClub();
   const [linked, setLinked] = useState({ loading: true, players: [] });
   const [chosenId, setChosenId] = useState(null);
+  // Name of the entry just left, so the page that follows (the link offer, once the
+  // listener drops the entry) says what happened instead of looking like a reset.
+  const [leftName, setLeftName] = useState('');
   const uid = user?.uid || null;
 
   // Live so a successful link (or an admin clearing one) shows without a reload.
@@ -543,9 +619,31 @@ export default function MySessionsView() {
       {linked.loading ? (
         <p className="text-sm text-slate-400">Checking the roster…</p>
       ) : player ? (
-        <MyHistory clubId={clubId} slug={slug} club={club} playerId={player.id} uid={uid} />
+        <>
+          <MyHistory clubId={clubId} slug={slug} club={club} playerId={player.id} uid={uid} />
+          <LeaveRoster
+            key={player.id}
+            clubId={clubId}
+            clubName={clubName}
+            player={player}
+            onLeft={(name) => {
+              setLeftName(name);
+              setChosenId(null);
+            }}
+          />
+        </>
       ) : (
-        <LinkAccountPanel clubId={clubId} clubName={clubName} user={user} />
+        <>
+          {leftName && (
+            <p
+              role="status"
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200"
+            >
+              You left the {clubName} roster. Your account is no longer linked to {leftName}.
+            </p>
+          )}
+          <LinkAccountPanel clubId={clubId} clubName={clubName} user={user} />
+        </>
       )}
     </Shell>
   );
