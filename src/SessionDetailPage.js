@@ -28,6 +28,7 @@ import {
   zonedWallTimeToDate,
 } from './sessionUtils';
 import { useClubPlayerList, useSession, useSessionRsvps } from './useClubSessions';
+import SessionRemindersPanel from './SessionRemindersPanel';
 import {
   RsvpCountsRow,
   TypeChip,
@@ -433,7 +434,7 @@ function TeamsAndScorePanel({ clubId, session, inIds, nameOf }) {
 
 export default function SessionDetailPage() {
   const { sessionId } = useParams();
-  const { clubId, slug, isClubAdmin, canScore } = useClub();
+  const { clubId, slug, club, isClubAdmin, canScore } = useClub();
   const { user } = useAuth();
   const { session, loading, notFound } = useSession(clubId, sessionId);
   const rsvps = useSessionRsvps(clubId, sessionId);
@@ -626,7 +627,15 @@ export default function SessionDetailPage() {
             <p className="text-xs text-slate-500">
               Use the In / Out buttons beside any name above to answer for that player.
             </p>
-            {/* Reminders panel — Task 6 */}
+            <SessionRemindersPanel
+              clubId={clubId}
+              slug={slug}
+              clubName={club?.name || ''}
+              session={session}
+              sessionId={sessionId}
+              invitedIds={invitedIds}
+              statusById={statusById}
+            />
           </section>
         )}
       </div>
