@@ -1,18 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  collection,
   getDocs,
   limit,
   orderBy,
   query,
   where,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { profilesCol } from './clubPaths';
+import ProfileAvatar from './components/ProfileAvatar';
 import {
   NE_STATES,
   POSITIONS,
-  initialsFromName,
   profileSearchPrefix,
   skillLabel,
   stateLabel,
@@ -47,7 +46,7 @@ export default function PlayersPage() {
       setLoading(true);
       setError('');
       try {
-        const col = collection(db, 'profiles');
+        const col = profilesCol();
         const constraints = [where('isPublic', '==', true)];
         if (lookingOnly) constraints.push(where('lookingForPickup', '==', true));
         if (state) constraints.push(where('state', '==', state));
@@ -196,7 +195,7 @@ export default function PlayersPage() {
               >
                 <Link to={`/players/${p.id}`} className={`${cardClass} block h-full group`}>
                   <div className="flex items-start gap-3">
-                    <Avatar photoURL={p.photoURL} name={p.displayName} />
+                    <ProfileAvatar photoURL={p.photoURL} name={p.displayName} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <h2 className="font-display font-semibold text-white truncate group-hover:text-amber-200 transition-colors">
@@ -232,22 +231,5 @@ export default function PlayersPage() {
         )}
       </div>
     </div>
-  );
-}
-
-function Avatar({ photoURL, name }) {
-  if (photoURL) {
-    return (
-      <img
-        src={photoURL}
-        alt=""
-        className="h-12 w-12 rounded-full object-cover ring-2 ring-slate-700 group-hover:ring-amber-400/50 transition"
-      />
-    );
-  }
-  return (
-    <span className="h-12 w-12 rounded-full bg-gradient-to-br from-amber-500/30 to-sky-500/20 ring-2 ring-slate-700 flex items-center justify-center font-display font-bold text-amber-200 text-sm">
-      {initialsFromName(name)}
-    </span>
   );
 }

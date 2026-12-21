@@ -36,7 +36,17 @@ function avatarClass(name) {
   return AVATAR_CLASSES[h % AVATAR_CLASSES.length];
 }
 
-function Avatar({ name }) {
+// A player added from a public profile carries its photo; everyone else gets initials.
+function Avatar({ name, photoURL }) {
+  if (photoURL) {
+    return (
+      <img
+        src={photoURL}
+        alt=""
+        className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-slate-600"
+      />
+    );
+  }
   return (
     <span
       aria-hidden="true"
@@ -49,19 +59,29 @@ function Avatar({ name }) {
   );
 }
 
-function NameBlock({ player }) {
+function NameBlock({ player, isClubAdmin }) {
   return (
     <span className="min-w-0">
       <span className="block truncate font-semibold text-white">{player.name}</span>
       {player.isManager && (
         <span className="block text-xs font-medium text-amber-300/90">Manager</span>
       )}
+      {/* Admins only: someone who used "Leave this roster" is unlinked but still listed
+          (the club keeps their history), so the admin can decide whether to remove them. */}
+      {isClubAdmin && player.leftAt && !player.uid && (
+        <span className="block text-xs text-slate-500">Left the roster from their account</span>
+      )}
     </span>
   );
 }
 
-function ContactLine({ contact }) {
+function ContactLine({ contact, player }) {
   const parts = [contact?.email, contact?.phone].filter(Boolean);
+  // A linked player with no contact row (added from a profile) is still reachable:
+  // reminders go to their account email, server-side, without the club ever seeing it.
+  if (!parts.length && player.uid) {
+    return <span className="block text-xs text-slate-400">Reached through their VolleyScores account</span>;
+  }
   if (!parts.length) return <span className="text-xs text-slate-500">No contact details</span>;
   return <span className="block truncate text-xs text-slate-400">{parts.join(' · ')}</span>;
 }
@@ -72,6 +92,7 @@ export default function RosterPage() {
   const { players, contacts, contactsLoaded, loading } = useRosterPlayers(clubId, isClubAdmin);
   const { gpById, loading: statsLoading } = useRosterStats(clubId);
   const [search, setSearch] = useState('');
+  const [addRequest, setAddRequest] = useState(null);
 
   const sorted = useMemo(() => sortPlayers(players), [players]);
   const visible = useMemo(() => {
@@ -119,7 +140,15 @@ export default function RosterPage() {
           </Link>
         )}
 
-        {isClubAdmin && <RosterAdminPanel clubId={clubId} players={players} />}
+        {isClubAdmin && (
+          <RosterAdminPanel
+            clubId={clubId}
+            players={players}
+            contacts={contacts}
+            contactsLoaded={contactsLoaded}
+            addRequest={addRequest}
+          />
+        )}
 
         <input
           type="search"
@@ -136,6 +165,18 @@ export default function RosterPage() {
             {players.length ? 'No players match that search.' : 'No players on the roster yet.'}
           </p>
         )}
+        {/* An admin searching for someone who is not here is usually about to add them;
+            this hands the name to the add form, whose suggestions then check public
+            profiles before a new entry is made. */}
+        {isClubAdmin && !loading && !visible.length && search.trim() && (
+          <button
+            type="button"
+            onClick={() => setAddRequest({ name: search.trim(), nonce: Date.now() })}
+            className="mx-auto flex min-h-[44px] items-center rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 text-sm font-semibold text-amber-200 hover:bg-amber-500/15"
+          >
+            Add &ldquo;{search.trim()}&rdquo;
+          </button>
+        )}
 
         {visible.length > 0 && (
           <>
@@ -144,9 +185,9 @@ export default function RosterPage() {
               {visible.map((p) => (
                 <li key={p.id} className="px-3 py-2">
                   <div className="flex min-h-[44px] items-center gap-3">
-                    <Avatar name={p.name} />
+                    <Avatar name={p.name} photoURL={p.photoURL} />
                     <span className="min-w-0 flex-1">
-                      <NameBlock player={p} />
+                      <NameBlock player={p} isClubAdmin={isClubAdmin} />
                       <span className="block text-[11px] font-semibold uppercase tracking-wide text-slate-400">
                         {position(p)}
                       </span>
@@ -158,11 +199,12 @@ export default function RosterPage() {
                   </div>
                   {isClubAdmin && (
                     <div className="pl-[52px]">
-                      <ContactLine contact={contacts.get(p.id)} />
+                      <ContactLine contact={contacts.get(p.id)} player={p} />
                       <PlayerAdminActions
                         clubId={clubId}
                         player={p}
-                        contact={contacts.get(p.id)}
+                        players={players}
+                        contacts={contacts}
                         contactsLoaded={contactsLoaded}
                       />
                     </div>
@@ -192,8 +234,8 @@ export default function RosterPage() {
                     <tr key={p.id} className="hover:bg-slate-800/40">
                       <td className="px-4 py-2">
                         <div className="flex items-center gap-3">
-                          <Avatar name={p.name} />
-                          <NameBlock player={p} />
+                          <Avatar name={p.name} photoURL={p.photoURL} />
+                          <NameBlock player={p} isClubAdmin={isClubAdmin} />
                         </div>
                       </td>
                       <td className="px-4 py-2 text-xs font-semibold uppercase tracking-wide text-slate-300">
@@ -204,7 +246,7 @@ export default function RosterPage() {
                       </td>
                       {isClubAdmin && (
                         <td className="max-w-[16rem] px-4 py-2">
-                          <ContactLine contact={contacts.get(p.id)} />
+                          <ContactLine contact={contacts.get(p.id)} player={p} />
                         </td>
                       )}
                       {isClubAdmin && (
@@ -212,7 +254,8 @@ export default function RosterPage() {
                           <PlayerAdminActions
                             clubId={clubId}
                             player={p}
-                            contact={contacts.get(p.id)}
+                            players={players}
+                            contacts={contacts}
                             contactsLoaded={contactsLoaded}
                           />
                         </td>

@@ -39,6 +39,15 @@ addresses), and approval. The load-bearing case is that **an admin cannot add a 
 never asked** — an admin creating a membership for someone else is allowed *only* when
 that person's request document exists, and only they can create it.
 
+It also covers leaving a roster, the one write a non-admin may make to `players/`: the
+account linked to an entry may remove its own `uid` (plus `profileLinked`, and stamp
+`leftAt` with the server clock) and change nothing else. The load-bearing cases are that
+the rule can only ever **unlink** — an unlinked user cannot set a `uid` with a
+leave-shaped write, a linked user cannot hand the entry to another uid or link
+themselves back after leaving — and that name and `isManager` stay admin-only. Admins
+adding a player straight from a public profile (with its `uid`) and the
+`isPublic == true` prefix query that search runs are covered alongside.
+
 `rest-auth.test.mjs` covers the assumption `api/send-invite.js` is built on: that a
 Firebase ID token passed as a Bearer to the Firestore REST API is evaluated against these
 rules. A club admin's token can read an invite; a scorer's cannot; an anonymous request
@@ -56,7 +65,7 @@ cd firestore-tests && npm init -y && npm pkg set type=module \
 
 E=./firestore-tests/node_modules/.bin/firebase
 
-# Rules — 227 tests
+# Rules — 248 tests
 $E emulators:exec --only firestore --project demo-clubs \
   "RULES_FILE=$PWD/firestore.rules node firestore-tests/rules.test.mjs"
 

@@ -335,3 +335,125 @@ export function rosterForTeam(rosters, team, playersById) {
     .map((id) => playersById?.get?.(id))
     .filter(Boolean);
 }
+
+// ---- Avoiding duplicate players ----
+//
+// The identity anchor for a person is their account `uid`; a name is only ever a hint.
+// Two "Sam Lee"s can be two people, so a name match asks the admin rather than refusing.
+// An email cannot be shared, though: /api/link-player links EVERY roster entry whose
+// contact email matches the signed-in address, so two entries on one address would quietly
+// merge two people's histories under one account. That is why the email check blocks.
+
+/** How a typed name is compared with a stored `nameLower`. */
+export const nameKey = (name) => text(name).toLowerCase();
+
+/** The first other player with exactly this name, or null. `excludeId` skips the one being edited. */
+export function findSameName(players, name, excludeId) {
+  const key = nameKey(name);
+  if (!key) return null;
+  return (
+    (players || []).find(
+      (p) => p?.id !== excludeId && nameKey(p?.nameLower || p?.name) === key
+    ) || null
+  );
+}
+
+/**
+ * The id of another player whose club contact row already uses this email, or null.
+ * `contacts` is the admin's Map of playerId -> { email, phone }.
+ */
+export function findSameEmail(contacts, email, excludeId) {
+  const key = normalizePlayerEmail(email);
+  if (!key || !contacts) return null;
+  for (const [id, contact] of contacts) {
+    if (id !== excludeId && normalizePlayerEmail(contact?.email) === key) return id;
+  }
+  return null;
+}
+
+/**
+ * Does a roster player answer to what the admin is typing? A prefix of the full name or
+ * of any word in it, so "lee" finds "Sam Lee" — the roster is local and small, and a
+ * looser match here is exactly what catches the duplicate before it is created. Public
+ * profiles cannot be matched this loosely: Firestore only does a prefix on one field.
+ */
+export function playerMatchesName(player, query) {
+  const q = nameKey(query);
+  if (!q) return false;
+  const name = nameKey(player?.nameLower || player?.name);
+  return name.startsWith(q) || name.split(/\s+/).some((word) => word.startsWith(q));
+}
+
+export const NAME_SEARCH_MIN = 2;
+const ROSTER_SUGGESTIONS_MAX = 5;
+
+/**
+ * Group what the add-player combobox shows for one query.
+ *
+ *   onRoster  [{ player, profile }]  already here — matched by name, or because the
+ *                                    profile's account (uid) is already linked to them.
+ *                                    `profile` is that profile when the match was by uid.
+ *   profiles  [{ profile, sameName }] opted-in public profiles NOT already on the roster.
+ *                                    `sameName` is an unlinked roster player with the same
+ *                                    name — probably the same person, added by hand.
+ *   newName   the trimmed query, for "Add '{newName}' as a new player".
+ *
+ * A profile whose uid is on the roster is moved to `onRoster` rather than shown twice:
+ * offering to add someone who is already here is the duplicate this exists to prevent.
+ */
+export function groupNameSearch({ query, players, profiles }) {
+  const newName = text(query);
+  if (newName.length < NAME_SEARCH_MIN) return { onRoster: [], profiles: [], newName };
+
+  const byUid = new Map();
+  (players || []).forEach((p) => {
+    if (p?.uid) byUid.set(p.uid, p);
+  });
+
+  const onRoster = [];
+  const seen = new Set();
+  const push = (player, profile) => {
+    if (seen.has(player.id)) return;
+    seen.add(player.id);
+    onRoster.push({ player, profile: profile || null });
+  };
+
+  const fresh = [];
+  (profiles || []).forEach((profile) => {
+    const linked = byUid.get(profile?.id);
+    if (linked) push(linked, profile);
+    else fresh.push(profile);
+  });
+  sortPlayers((players || []).filter((p) => playerMatchesName(p, newName))).forEach((p) => push(p));
+
+  return {
+    onRoster: onRoster.slice(0, ROSTER_SUGGESTIONS_MAX),
+    profiles: fresh.map((profile) => {
+      const twin = findSameName(players, profile?.displayName);
+      return { profile, sameName: twin && !twin.uid ? twin : null };
+    }),
+    newName,
+  };
+}
+
+/**
+ * The player document written when an admin picks a public profile. Linked to the
+ * account from the start (`uid`), so the person sees the club on My sessions straight
+ * away and reminders reach them through their account email. No contact row: the club
+ * never learns the account's address — the server reads it when it has to send mail.
+ */
+export function playerFromProfile(profile) {
+  const name = text(profile?.displayName);
+  const position = (Array.isArray(profile?.positions) ? profile.positions : []).find((p) =>
+    POSITIONS.includes(p)
+  );
+  return {
+    name,
+    nameLower: name.toLowerCase(),
+    position: position || '',
+    uid: text(profile?.id),
+    photoURL: profile?.photoURL || null,
+    profileLinked: true,
+    isManager: false,
+  };
+}

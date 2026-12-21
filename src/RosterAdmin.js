@@ -8,15 +8,26 @@
 // — and batching is what keeps the two from drifting: a contact row with no player is an
 // email with no name, and a half-saved edit would show the new name beside the old phone.
 // The UI being admin-only is convenience; the rules reject these writes from anyone else.
-import React, { useMemo, useState } from 'react';
-import { deleteField, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+//
+// The one exception to the pairing is a player added from a public VolleyScores profile:
+// that write carries the account's `uid` and no contact row at all, because the club
+// never learns the account's email (see addFromProfile).
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { deleteField, doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
 import { db } from './firebase';
+import { useAuth } from './AuthContext';
 import { playerContactDoc, playerDoc, playersCol } from './clubPaths';
 import ConfirmDialog from './components/ConfirmDialog';
+import PlayerNameSearch from './PlayerNameSearch';
 import {
   POSITIONS,
+  findSameEmail,
+  findSameName,
+  nameKey,
+  normalizePlayerEmail,
   normalizePlayerInput,
   parseBulkPlayers,
+  playerFromProfile,
   validatePlayerInput,
 } from './playerUtils';
 import {
@@ -86,10 +97,44 @@ async function updatePlayer(clubId, playerId, clean, previous) {
   await batch.commit();
 }
 
-function PlayerForm({ initial, submitLabel, busy, onSubmit, onCancel }) {
+/**
+ * Add or edit one player.
+ *
+ * Duplicate checks run here, against the roster the admin is looking at: a second player
+ * with the same EMAIL is refused (see playerUtils — link-player would merge them), a
+ * second player with the same NAME is only questioned, since two Sam Lees do exist. The
+ * name check fires on an edit only when the name actually changed, or an existing pair
+ * would nag on every save of either.
+ *
+ * In add mode the Name field drives PlayerNameSearch underneath it. Choosing "add as a new
+ * player" there just folds the suggestions away; the form below is the manual add.
+ */
+function PlayerForm({
+  initial,
+  editingId,
+  submitLabel,
+  busy,
+  onSubmit,
+  onCancel,
+  players,
+  contacts,
+  contactsLoaded,
+  search,
+}) {
   const [form, setForm] = useState(initial || EMPTY_FORM);
   const [error, setError] = useState('');
+  const [twin, setTwin] = useState(null); // { player, clean } while asking "add anyway?"
+  const [suggestionsOff, setSuggestionsOff] = useState(false);
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+  const adding = !editingId;
+
+  const finish = async (clean) => {
+    const ok = await onSubmit(clean);
+    if (ok && adding) {
+      setForm(EMPTY_FORM);
+      setSuggestionsOff(false);
+    }
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -98,20 +143,60 @@ function PlayerForm({ initial, submitLabel, busy, onSubmit, onCancel }) {
       setError(problem);
       return;
     }
+    const clean = normalizePlayerInput(form);
+    const emailChanged = clean.email !== normalizePlayerEmail(initial?.email);
+    if (clean.email && emailChanged) {
+      // An unloaded contacts map would say "nobody uses that address" about everyone.
+      if (!contactsLoaded) {
+        setError('Still loading contact details — try again in a moment.');
+        return;
+      }
+      const otherId = findSameEmail(contacts, clean.email, editingId);
+      if (otherId) {
+        const other = (players || []).find((p) => p.id === otherId);
+        setError(
+          `${other?.name || 'Another player'} already uses ${clean.email}. Each address can belong to ` +
+            'one player — it is how a player’s account finds their roster entry.'
+        );
+        return;
+      }
+    }
     setError('');
-    const ok = await onSubmit(normalizePlayerInput(form));
-    if (ok && !initial) setForm(EMPTY_FORM);
+    const nameChanged = adding || nameKey(initial?.name) !== clean.nameLower;
+    const same = nameChanged ? findSameName(players, clean.name, editingId) : null;
+    if (same) {
+      setTwin({ player: same, clean });
+      return;
+    }
+    await finish(clean);
   };
+
+  const showSuggestions = adding && search && !suggestionsOff;
 
   return (
     <form onSubmit={submit} className="space-y-3">
+      <label className="block">
+        <span className={labelClass}>
+          Name <span className="text-red-400">*</span>
+        </span>
+        <input
+          value={form.name}
+          onChange={set('name')}
+          placeholder={adding ? 'Start typing a name' : 'Player name'}
+          autoComplete="off"
+          className={inputClass}
+        />
+      </label>
+      {showSuggestions && (
+        <PlayerNameSearch
+          query={form.name}
+          players={players}
+          busyUid={search.busyUid}
+          onPickProfile={search.onPickProfile}
+          onAddNew={() => setSuggestionsOff(true)}
+        />
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
-        <label className="block">
-          <span className={labelClass}>
-            Name <span className="text-red-400">*</span>
-          </span>
-          <input value={form.name} onChange={set('name')} placeholder="Player name" className={inputClass} />
-        </label>
         <label className="block">
           <span className={labelClass}>Position</span>
           <select value={form.position} onChange={set('position')} className={inputClass}>
@@ -166,6 +251,25 @@ function PlayerForm({ initial, submitLabel, busy, onSubmit, onCancel }) {
           </button>
         )}
       </div>
+
+      <ConfirmDialog
+        open={!!twin}
+        title={`Another ${twin?.player.name || 'player'} is on the roster`}
+        confirmLabel={adding ? 'Add anyway' : 'Save anyway'}
+        cancelLabel="Go back"
+        onConfirm={() => {
+          const { clean } = twin;
+          setTwin(null);
+          finish(clean);
+        }}
+        onCancel={() => setTwin(null)}
+      >
+        <p>
+          Another player named {twin?.player.name} is already on the roster —{' '}
+          {adding ? 'add anyway' : 'save anyway'}? If it is the same person, edit the existing
+          entry instead, so their sessions and tournaments stay in one place.
+        </p>
+      </ConfirmDialog>
     </form>
   );
 }
@@ -178,7 +282,7 @@ function PlayerForm({ initial, submitLabel, busy, onSubmit, onCancel }) {
  * until the roster is public. Rows that fail validation or duplicate an existing name
  * are shown and skipped, never silently dropped or silently saved.
  */
-function BulkAdd({ clubId, players, onDone }) {
+function BulkAdd({ clubId, players, contacts, contactsLoaded, onDone }) {
   const [textValue, setTextValue] = useState('');
   const [preview, setPreview] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -191,6 +295,7 @@ function BulkAdd({ clubId, players, onDone }) {
 
   const buildPreview = () => {
     const seen = new Set();
+    const seenEmails = new Set();
     setPreview(
       parseBulkPlayers(textValue).map((row) => {
         const problem = validatePlayerInput(row);
@@ -200,7 +305,12 @@ function BulkAdd({ clubId, players, onDone }) {
         let issue = problem;
         if (!issue && existingNames.has(key)) issue = 'Already on the roster';
         if (!issue && seen.has(key)) issue = 'Listed twice';
+        // Email is checked too, and against the roster's contacts as well as the paste:
+        // one address on two players would have /api/link-player merge them.
+        if (!issue && row.email && findSameEmail(contacts, row.email)) issue = 'Email already on the roster';
+        if (!issue && row.email && seenEmails.has(row.email)) issue = 'Email listed twice';
         seen.add(key);
+        if (row.email) seenEmails.add(row.email);
         return { ...row, issue };
       })
     );
@@ -248,7 +358,8 @@ function BulkAdd({ clubId, players, onDone }) {
         <button
           type="button"
           onClick={buildPreview}
-          disabled={!textValue.trim()}
+          // Waits for contacts, or the email check would pass everything.
+          disabled={!textValue.trim() || !contactsLoaded}
           className={`${secondaryButtonClass} w-full`}
         >
           Preview
@@ -298,17 +409,55 @@ function BulkAdd({ clubId, players, onDone }) {
 }
 
 /**
+ * Tell the person they were added, server-side (the club never sees their address).
+ * Resolves to '' on success or to the reason it did not go out — never throws, because
+ * the add has already happened and stands either way.
+ */
+async function notifyAdded(user, clubId, playerId) {
+  try {
+    const res = await fetch('/api/notify-added', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${await user.getIdToken()}`,
+      },
+      body: JSON.stringify({ club: clubId, playerId }),
+    });
+    if (res.ok) return '';
+    const body = await res.json().catch(() => ({}));
+    return body.error || 'the email service did not answer';
+  } catch {
+    return 'no connection';
+  }
+}
+
+/**
  * The "add players" panel above the roster: closed by default so the roster itself is
  * what an admin sees first, with one-player and bulk-paste modes behind it.
+ *
+ * `addRequest` ({ name, nonce }) is how the roster search below opens this prefilled:
+ * the nonce remounts the form so a second request with the same name still resets it.
  */
-export default function RosterAdminPanel({ clubId, players }) {
+export default function RosterAdminPanel({ clubId, players, contacts, contactsLoaded, addRequest }) {
+  const { user } = useAuth();
   const [mode, setMode] = useState(null); // null | 'one' | 'bulk'
   const [busy, setBusy] = useState(false);
+  const [busyUid, setBusyUid] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState(null); // { ok, text }
+  const panelRef = useRef(null);
+
+  useEffect(() => {
+    if (!addRequest) return;
+    setMode('one');
+    setNotice(null);
+    panelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [addRequest]);
 
   const addOne = async (clean) => {
     setBusy(true);
     setError('');
+    setNotice(null);
     try {
       const batch = writeBatch(db);
       addToBatch(batch, clubId, clean);
@@ -320,6 +469,43 @@ export default function RosterAdminPanel({ clubId, players }) {
     } finally {
       setBusy(false);
     }
+  };
+
+  /**
+   * Picked from public profiles: added straight away, already linked, then emailed.
+   * Decided 2026-12-21 — add now and notify, rather than invite-and-wait: the profile is
+   * public precisely so clubs can find its owner, and the email carries a one-tap way off
+   * the roster (the self-unlink rule on players/ in firestore.rules) for anyone who did
+   * not want this.
+   */
+  const addFromProfile = async (profile) => {
+    // The suggestions already hide anyone linked here; this covers a snapshot that
+    // arrived between the render and the tap.
+    if (players.some((p) => p.uid === profile.id)) return;
+    setBusyUid(profile.id);
+    setError('');
+    setNotice(null);
+    const ref = doc(playersCol(clubId));
+    try {
+      await setDoc(ref, {
+        ...playerFromProfile(profile),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (e) {
+      setError(e?.message || 'Could not add that player.');
+      setBusyUid('');
+      return;
+    }
+    const name = profile.displayName || 'them';
+    const problem = await notifyAdded(user, clubId, ref.id);
+    setNotice(
+      problem
+        ? { ok: false, text: `Added ${name}. We could not email them (${problem}) — they will still see the club when they sign in.` }
+        : { ok: true, text: `Added ${name} and emailed them to let them know.` }
+    );
+    setBusyUid('');
+    setMode(null);
   };
 
   const tab = (value, label) => (
@@ -338,20 +524,44 @@ export default function RosterAdminPanel({ clubId, players }) {
   );
 
   return (
-    <section className={cardQuiet}>
+    <section ref={panelRef} className={`${cardQuiet} scroll-mt-4`}>
       <div className="flex gap-2">
         {tab('one', '+ Add player')}
         {tab('bulk', 'Bulk paste')}
       </div>
       {error && <p className="mt-3 text-sm text-red-300">{error}</p>}
+      {notice && (
+        <p
+          role="status"
+          className={`mt-3 text-sm ${notice.ok ? 'text-emerald-300' : 'text-amber-200'}`}
+        >
+          {notice.text}
+        </p>
+      )}
       {mode === 'one' && (
         <div className="mt-4">
-          <PlayerForm submitLabel="Add player" busy={busy} onSubmit={addOne} />
+          <PlayerForm
+            key={addRequest?.nonce || 'blank'}
+            initial={addRequest ? { ...EMPTY_FORM, name: addRequest.name } : undefined}
+            submitLabel="Add player"
+            busy={busy}
+            onSubmit={addOne}
+            players={players}
+            contacts={contacts}
+            contactsLoaded={contactsLoaded}
+            search={{ busyUid, onPickProfile: addFromProfile }}
+          />
         </div>
       )}
       {mode === 'bulk' && (
         <div className="mt-4">
-          <BulkAdd clubId={clubId} players={players} onDone={() => setMode(null)} />
+          <BulkAdd
+            clubId={clubId}
+            players={players}
+            contacts={contacts}
+            contactsLoaded={contactsLoaded}
+            onDone={() => setMode(null)}
+          />
         </div>
       )}
     </section>
@@ -362,7 +572,8 @@ export default function RosterAdminPanel({ clubId, players }) {
  * Per-player admin actions: Edit (in a dialog, so it works the same from a mobile row
  * and a desktop table cell), toggle Manager, Remove.
  */
-export function PlayerAdminActions({ clubId, player, contact, contactsLoaded }) {
+export function PlayerAdminActions({ clubId, player, players, contacts, contactsLoaded }) {
+  const contact = contacts.get(player.id);
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -467,10 +678,14 @@ export function PlayerAdminActions({ clubId, player, contact, contactsLoaded }) 
                 phone: contact?.phone || '',
                 isManager: !!player.isManager,
               }}
+              editingId={player.id}
               submitLabel="Save"
               busy={busy}
               onSubmit={save}
               onCancel={() => setEditing(false)}
+              players={players}
+              contacts={contacts}
+              contactsLoaded={contactsLoaded}
             />
             {error && <p className="mt-3 text-sm text-red-300">{error}</p>}
           </div>

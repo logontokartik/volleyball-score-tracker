@@ -84,10 +84,12 @@ export default function SessionRemindersPanel({
     return onlyUnanswered ? list.filter((r) => !r.status) : list;
   }, [invitedIds, nameById, statusById, contacts, onlyUnanswered]);
 
-  const withEmail = useMemo(
-    () => invitedIds.filter((id) => contacts.get(id)?.email).length,
-    [invitedIds, contacts]
-  );
+  // A linked account counts: /api/session-reminders falls back to the account's email
+  // (read server-side) for a player the club has no address for.
+  const withEmail = useMemo(() => {
+    const linked = new Set(players.filter((p) => p.uid).map((p) => p.id));
+    return invitedIds.filter((id) => contacts.get(id)?.email || linked.has(id)).length;
+  }, [invitedIds, contacts, players]);
 
   const start = toDate(session.startsAt);
   if (session.status !== 'scheduled' || !start || start.getTime() <= Date.now()) return null;
@@ -208,7 +210,7 @@ export default function SessionRemindersPanel({
             : dueAt && dueAt.getTime() > Date.now()
               ? `Scheduled for ${formatWhen(dueAt, timeZone)}.`
               : 'Due now — goes out with the next hourly run.'}{' '}
-          {withEmail} of {invitedIds.length} invited have an email on file.
+          {withEmail} of {invitedIds.length} invited can be emailed.
         </p>
         <button
           type="button"
