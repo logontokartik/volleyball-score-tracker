@@ -43,3 +43,7 @@ export const chipActiveClass =
 
 export const sectionLabel =
   'text-xs font-bold uppercase tracking-[0.14em] text-amber-400/90';
+
+// Narrow single-column variant for the club session pages (Schedule, a session, More):
+// a list of cards wider than a phone just stretches the In / Out / Unknown numbers apart.
+export const pageInnerNarrow = 'relative z-10 max-w-2xl mx-auto px-4 sm:px-6 py-6 sm:py-10';
