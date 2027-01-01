@@ -1,6 +1,6 @@
 import fs from 'fs';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, deleteField, writeBatch, collectionGroup, query, where, getDocs, orderBy, startAt, endAt, limit, serverTimestamp } from 'firebase/firestore';
+import { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, deleteField, writeBatch, collectionGroup, query, where, getDocs, orderBy, startAt, endAt, limit, serverTimestamp, Timestamp } from 'firebase/firestore';
 
 const env = await initializeTestEnvironment({
   projectId: 'demo-clubs',
@@ -571,12 +571,55 @@ await t('club spare NOT listed CANNOT answer a custom session',
   ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/scustom/rsvps/ps'), RSVP('ps','in'))));
 await t('regular (no isSpare) still answers a whole-roster session with spares',
   ()=>assertSucceeds(setDoc(doc(linked,'clubs/gvbl/sessions/srostersp/rsvps/pl'), RSVP('pl','in'))));
+// Each waitlisted case starts from no doc: re-answering the same status must keep the
+// stored respondedAt (see below), and these cases are about the flag, not the stamp.
+const clearRsvp = (path) => env.withSecurityRulesDisabled((c) => deleteDoc(doc(c.firestore(), path)));
+await clearRsvp('clubs/gvbl/sessions/scustomsp/rsvps/ps');
 await t('self-RSVP may carry waitlisted: true',
   ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:true })));
+await clearRsvp('clubs/gvbl/sessions/scustomsp/rsvps/ps');
 await t('self-RSVP may carry waitlisted: false',
   ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:false })));
 await t('self-RSVP CANNOT carry a non-bool waitlisted',
   ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:'yes' })));
+
+console.log('\n--- self-RSVP respondedAt is the server clock (the waitlist order) ---');
+// sessionLineup orders spares by respondedAt, so a self-answer may not choose its own: a
+// new answer carries request.time (serverTimestamp()), and re-answering the same status
+// keeps the stored stamp. Without this a spare could write last week's date and jump
+// everyone already waiting.
+const SP = 'clubs/gvbl/sessions/scustomsp/rsvps/ps';
+const PAST = Timestamp.fromDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+await clearRsvp(SP);
+await t('self-RSVP CANNOT create with a forged past respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','in'), respondedAt:PAST })));
+await t('self-RSVP CANNOT create without respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { playerId:'ps', status:'in', via:'app' })));
+await t('self-RSVP creates with serverTimestamp',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','in'))));
+await t('self-RSVP CANNOT change status with a forged past respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:PAST })));
+await t('self-RSVP changes status with serverTimestamp',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','out'))));
+await t('self-RSVP re-answers the same status keeping the stored respondedAt',
+  async ()=>{ const s = await getDoc(doc(spare,SP));
+    await assertSucceeds(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:s.data().respondedAt })); });
+await t('self-RSVP CANNOT move respondedAt to the past without a status change',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:PAST })));
+await t('self-RSVP CANNOT restamp respondedAt without a status change',
+  ()=>assertFails(setDoc(doc(spare,SP), RSVP('ps','out'))));
+await t('self-RSVP CANNOT drop respondedAt without a status change',
+  ()=>assertFails(setDoc(doc(spare,SP), { playerId:'ps', status:'out', via:'app' })));
+// An RSVP from before the field existed has no stamp to keep.
+await env.withSecurityRulesDisabled((c) => setDoc(doc(c.firestore(), SP), { playerId:'ps', status:'in', via:'app', uid:'sp' }));
+await t('unstamped RSVP re-answered without respondedAt',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), { playerId:'ps', status:'in', via:'app', uid:'sp' })));
+await t('unstamped RSVP CANNOT take a forged past respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','in'), respondedAt:PAST })));
+await t('unstamped RSVP re-answered with serverTimestamp',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','in'))));
+await t('admin may still set any respondedAt',
+  ()=>assertSucceeds(setDoc(doc(gAdmin,SP), { ...RSVP('ps','in','admin'), respondedAt:PAST })));
 await t('admin writes spareIds + playersNeeded on a series',
   ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/series/sr1'), { spareIds:['ps'], playersNeeded:12 })));
 await t('admin writes spareIds + playersNeeded on a session',

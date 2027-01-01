@@ -111,6 +111,30 @@ service cloud.firestore {
       return exists(sessionRef(clubId, sessionId))
         && sessionOpenTo(clubId, get(sessionRef(clubId, sessionId)).data, playerId);
     }
+    // `respondedAt` on a self-RSVP is the waitlist order (sessionLineup sorts spares by
+    // it), so unlike `waitlisted` it cannot be trusted from the client: a spare who wrote
+    // a date from last week would jump everyone already waiting. So:
+    // - a new answer (the doc is created, or `status` changes) must carry the server's
+    //   clock: `respondedAt == request.time`, which is what serverTimestamp() writes;
+    // - re-answering the SAME status must keep the stamp already there — re-tapping In
+    //   must neither lose a place nor buy a better one. An older RSVP with no stamp (from
+    //   before the field existed) may stay unstamped or take the server clock, which is
+    //   what answerRespondedAt() in src/sessionUtils.js writes in that case; neither can
+    //   put anyone ahead of an earlier answer.
+    // Admin writes take the admin branch and are not limited: correcting the order is an
+    // admin's call. /api/rsvp writes with the Admin SDK and stamps the server clock itself.
+    function selfRespondedAtHonest() {
+      let next = request.resource.data;
+      let fresh = 'respondedAt' in next && next.respondedAt == request.time;
+      let newAnswer = resource == null || resource.data.status != next.status;
+      let hadStamp = resource != null && 'respondedAt' in resource.data
+        && resource.data.respondedAt != null;
+      return (newAnswer && fresh)
+        || (!newAnswer && hadStamp
+            && 'respondedAt' in next && next.respondedAt == resource.data.respondedAt)
+        || (!newAnswer && !hadStamp
+            && (!('respondedAt' in next) || next.respondedAt == null || fresh));
+    }
     function sessionScorerFieldsOnly() {
       return request.resource.data.diff(resource.data)
         .affectedKeys().hasOnly(['score', 'lightPlayerIds', 'darkPlayerIds']);
@@ -465,7 +489,8 @@ service cloud.firestore {
             // a player who lies about it only changes whether THEY get a "spot opened"
             // email. Only its type is checked.
             && (!('waitlisted' in request.resource.data)
-                || request.resource.data.waitlisted is bool);
+                || request.resource.data.waitlisted is bool)
+            && selfRespondedAtHonest();
           allow delete: if isLinkedPlayer(clubId, playerId)
             && selfRsvpAllowed(clubId, sessionId, playerId);
         }

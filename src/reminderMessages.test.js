@@ -2,10 +2,15 @@ import {
   dueForReminder,
   formatWhen,
   groupText,
+  promotionEmail,
   reminderDueAt,
   reminderEmail,
   reminderText,
   smsUrl,
+  spareAskEmail,
+  spareGroupText,
+  spareHeadline,
+  spareText,
   whatsappUrl,
 } from './reminderMessages';
 
@@ -109,6 +114,97 @@ describe('reminderEmail', () => {
     expect(html).not.toContain('<b>Club');
     expect(html).toContain('A &amp; &quot;B&quot;');
     expect(html).toContain('href="https://x.test/?a=&quot;b&quot;"');
+  });
+});
+
+describe('spareHeadline', () => {
+  it('counts open spots, singular and plural', () => {
+    expect(spareHeadline({ needed: 12, short: 3 })).toBe('3 spots open');
+    expect(spareHeadline({ needed: 12, short: 1 })).toBe('1 spot open');
+  });
+  it('says full once the cap is reached', () => {
+    expect(spareHeadline({ needed: 12, short: 0 })).toBe('Session full — spares who say In go on the waitlist');
+  });
+  it('has no-cap wording without playersNeeded', () => {
+    expect(spareHeadline({ needed: 0, short: 0 })).toBe('No player cap — every spare who says In plays');
+    expect(spareHeadline(null)).toBe('No player cap — every spare who says In plays');
+  });
+});
+
+describe('spareText', () => {
+  it('offers the spot with the personal link', () => {
+    const text = spareText({ clubName: 'Westford VB', playerName: 'Sid Rao', session: session(), link: LINK });
+    expect(text).toBe(
+      `Hi Sid — a spot may be open at Scrimmage, Tue Dec 22 at 7:15 PM (Westford HS). Tap In to claim it: ${LINK}\n— Westford VB`
+    );
+  });
+  it('is honest about the waitlist when full', () => {
+    const text = spareText({ playerName: 'Sid', session: session(), link: LINK, full: true });
+    expect(text).toContain('is full right now');
+    expect(text).toContain('waitlist');
+    expect(text).toContain(LINK);
+    expect(text).not.toContain('claim it');
+  });
+});
+
+describe('spareGroupText', () => {
+  const url = 'https://volleyscores.app/c/westford/s/s1';
+  it('names the open spots and links only the public page', () => {
+    const text = spareGroupText({ clubName: 'Westford VB', session: session(), sessionUrl: url, lineup: { needed: 12, short: 2 } });
+    expect(text.startsWith('Westford VB: Scrimmage, Tue Dec 22 at 7:15 PM (Westford HS). 2 spots open for spares.')).toBe(true);
+    expect(text).toContain(url);
+    expect(text).not.toContain('/r/');
+  });
+  it('covers full and uncapped sessions', () => {
+    expect(spareGroupText({ session: session(), sessionUrl: url, lineup: { needed: 12, short: 0 } })).toContain('go on the waitlist');
+    expect(spareGroupText({ session: session(), sessionUrl: url, lineup: { needed: 0, short: 0 } })).toContain('Spares welcome.');
+  });
+});
+
+describe('spareAskEmail', () => {
+  it('says a spot may be open and carries the link', () => {
+    const { subject, html, text } = spareAskEmail({
+      clubName: 'Westford VB',
+      playerName: 'Sid Rao',
+      session: session(),
+      link: LINK,
+    });
+    expect(subject).toBe('A spot may be open: Scrimmage, Tue Dec 22 at 7:15 PM');
+    expect(text).toContain('A spot may be open at Scrimmage, Tue Dec 22 at 7:15 PM — tap In to claim it.');
+    expect(text).toContain(`Answer In or Out: ${LINK}`);
+    expect(text).not.toContain('waitlist');
+    expect(html).toContain(`href="${LINK}"`);
+    expect(html).toContain('Hi Sid, a spot may be open');
+  });
+  it('explains the waitlist on a capped session', () => {
+    const { text } = spareAskEmail({ playerName: 'Sid', session: session({ playersNeeded: 12 }), link: LINK });
+    expect(text).toContain('waitlist');
+  });
+  it('escapes the html', () => {
+    const { html } = spareAskEmail({ playerName: '<script>x</script>', session: session({ title: '<b>T</b>' }), link: LINK });
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('<b>T');
+  });
+});
+
+describe('promotionEmail', () => {
+  it('tells the spare they are in and how to drop out', () => {
+    const { subject, html, text } = promotionEmail({
+      clubName: 'Westford VB',
+      playerName: 'Sid Rao',
+      session: session({ title: 'Tuesday Run' }),
+      link: LINK,
+    });
+    expect(subject).toBe("A spot opened — you're in for Tuesday Run, Tue Dec 22 at 7:15 PM");
+    expect(text).toContain("A spot opened — you're in for Tuesday Run, Tue Dec 22 at 7:15 PM.");
+    expect(text).toContain(`Change my answer: ${LINK}`);
+    expect(text).toContain('— Westford VB');
+    expect(html).toContain(`href="${LINK}"`);
+    expect(html).toContain("Hi Sid, you're in");
+  });
+  it('escapes the html', () => {
+    const { html } = promotionEmail({ clubName: '<i>C</i>', playerName: 'A', session: session(), link: LINK });
+    expect(html).not.toContain('<i>C');
   });
 });
 

@@ -490,6 +490,12 @@ export default function SessionDetailPage() {
   const winner = sessionWinner(session);
 
   const writeRsvp = async (playerId, status, via) => {
+    const previous = rsvps.find((r) => (r.playerId || r.id) === playerId) || null;
+    // A player re-tapping the answer they already gave writes nothing, as in My sessions.
+    // The rules require a self-answer with an unchanged status to keep the stored
+    // `respondedAt`, and right after an answer that stamp is still a pending
+    // serverTimestamp (null in the local snapshot), so the write would be refused.
+    if (via === 'app' && previous?.status === status) return;
     setBusyId(playerId);
     setError('');
     try {
@@ -497,7 +503,6 @@ export default function SessionDetailPage() {
       if (status === null) {
         await deleteDoc(ref);
       } else {
-        const previous = rsvps.find((r) => (r.playerId || r.id) === playerId) || null;
         // The rules pin a self-answer to exactly these keys with via 'app' and the
         // caller's own uid; an admin's answer is stamped 'admin' so the two are
         // distinguishable later.
@@ -672,7 +677,7 @@ export default function SessionDetailPage() {
               clubName={club?.name || ''}
               session={session}
               sessionId={sessionId}
-              invitedIds={invitedIds}
+              lineup={lineup}
               statusById={statusById}
             />
           </section>
