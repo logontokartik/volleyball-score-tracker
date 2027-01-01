@@ -189,9 +189,12 @@ function lineupSummary(lineup, session, player) {
   };
 }
 
+// `via` too: sessionLineup counts an In from someone not invited only when an admin
+// marked it (`via: 'admin'`).
 const rsvpFromDoc = (r) => ({
   playerId: r.id,
   status: r.get('status'),
+  via: r.get('via') ?? null,
   respondedAt: r.get('respondedAt') ?? null,
 });
 

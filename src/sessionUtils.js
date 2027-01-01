@@ -418,11 +418,28 @@ function respondedMs(rsvp) {
  * leave it inconsistent and no security rule has to police a cap.
  *
  * - `inIds`: confirmed In. Regulars who said In, plus anyone not invited at all whom an
- *   admin marked In (they are playing; the admin said so), plus the earliest-answering
- *   spares by `respondedAt` (ties by playerId, so every reader agrees) up to whatever
- *   room `playersNeeded` leaves after the non-spares. With no cap every spare In counts.
- *   Regulars and admin-marked players are never capped, even past `playersNeeded`: the
- *   cap exists to stop spares crowding out regulars, not to turn regulars away.
+ *   admin marked In (`via: 'admin'` — they are playing; the admin said so), plus the
+ *   earliest-answering spares by `respondedAt` (ties by playerId, so every reader agrees)
+ *   up to whatever room `playersNeeded` leaves after the non-spares. With no cap every
+ *   spare In counts. Regulars and admin-marked players are never capped, even past
+ *   `playersNeeded`: the cap exists to stop spares crowding out regulars, not to turn
+ *   regulars away.
+ *
+ *   Any OTHER In from someone who is neither a regular nor a spare is ignored: it was
+ *   given while they were invited and they no longer are — a spare taken off `spareIds`,
+ *   a roster player newly ticked as a club spare. Counting it as an uncapped In would
+ *   let a stale answer crowd real spares onto the waitlist, with nobody on screen to
+ *   explain why. Such an In is listed nowhere (not in, not waitlisted).
+ *
+ *   "Neither" has to be decidable by callers that pass only the answering player's own
+ *   doc (MySessionsView, /api/rsvp). In custom mode it is: the session alone says who is
+ *   picked. In roster mode it takes the player's doc (`isSpare`), so an id absent from
+ *   `players` is given the benefit of the doubt and counted as a regular, exactly as
+ *   before; only a player passed in and shown not to be invited is dropped. Callers that
+ *   hold the whole roster (the session page, cards, the cron) therefore drop every stale
+ *   In from someone still on it, and single-player callers still count every other
+ *   regular's In toward the cap. (A player deleted from the roster after answering In
+ *   still counts, as rosterLineup notes: their answer is a record of the session.)
  * - `waitlistIds`: the remaining spares who said In, in `respondedAt` order. When a
  *   regular goes Out, the room reappears and the first of these moves into `inIds` on the
  *   next read — that is the whole "promotion" mechanism.
@@ -444,12 +461,22 @@ export function sessionLineup({ session, players = [], rsvps = [] }) {
     if (r?.playerId) rsvpById.set(r.playerId, r);
   }
 
+  const regularSet = new Set(regularIds);
+  const passedIds = new Set(normalisePlayers(players).map((p) => p.id));
+  const rosterMode = session?.invite === 'roster';
+  // See the note above: regular, admin-marked, or (roster mode) a player we were not
+  // shown and so cannot prove uninvited.
+  const countsAsIn = (playerId, r) =>
+    regularSet.has(playerId) || r.via === 'admin' || (rosterMode && !passedIds.has(playerId));
+
   const nonSpareIn = [];
   const spareIn = [];
   const outIds = [];
   for (const [playerId, r] of rsvpById) {
-    if (r.status === 'in') (spareSet.has(playerId) ? spareIn : nonSpareIn).push(r);
-    else if (r.status === 'out') outIds.push(playerId);
+    if (r.status === 'in') {
+      if (spareSet.has(playerId)) spareIn.push(r);
+      else if (countsAsIn(playerId, r)) nonSpareIn.push(r);
+    } else if (r.status === 'out') outIds.push(playerId);
   }
   spareIn.sort(
     (a, b) => respondedMs(a) - respondedMs(b) || (a.playerId < b.playerId ? -1 : a.playerId > b.playerId ? 1 : 0)
@@ -470,6 +497,25 @@ export function sessionLineup({ session, players = [], rsvps = [] }) {
     needed,
     short: needed ? Math.max(0, needed - inIds.length) : 0,
   };
+}
+
+/**
+ * Spares the hourly cron must put (back) on the waitlist: everyone in the lineup's
+ * `waitlistIds` whose RSVP is not stamped `waitlisted: true`, or who is already in the
+ * session's `waitlistNotifiedIds`.
+ *
+ * A spare confirmed In can lose their place without touching their own answer: a regular
+ * saying In later (regulars are uncapped), or the cap being lowered. Their RSVP still says
+ * `waitlisted: false` from when they answered, and they may be on `waitlistNotifiedIds`
+ * from an earlier promotion — either would stop the promotion email when the lineup puts
+ * them back In. Re-stamping `waitlisted: true` and clearing the notified record makes the
+ * next promotion look exactly like a first one.
+ */
+export function waitlistResets({ session, players = [], rsvps = [] }) {
+  const { waitlistIds } = sessionLineup({ session, players, rsvps });
+  const notified = new Set(Array.isArray(session?.waitlistNotifiedIds) ? session.waitlistNotifiedIds : []);
+  const rsvpById = new Map(rsvps.filter((r) => r?.playerId).map((r) => [r.playerId, r]));
+  return waitlistIds.filter((id) => rsvpById.get(id)?.waitlisted !== true || notified.has(id));
 }
 
 /**
@@ -522,10 +568,11 @@ export function lineupPosition(lineup, playerId) {
  * existing `respondedAt` is kept — re-answering the same status must not lose their
  * place — otherwise the new answer is stamped `now`, i.e. behind every earlier answer.
  *
- * `players` matters only for who counts as a spare, and in both invite modes that is
- * decided by the session alone (roster mode: `spareIds`; custom: `spareIds` minus
- * `invitedPlayerIds`), so a caller that has just the answering player's doc — /api/rsvp,
- * My sessions — gets the same answer as one holding the whole roster.
+ * Who counts as a spare is decided by the session alone in both invite modes (roster
+ * mode: `spareIds`; custom: `spareIds` minus `invitedPlayerIds`), so a caller that has
+ * just the answering player's doc — /api/rsvp, My sessions — agrees with one holding the
+ * whole roster on that. `players` otherwise only lets sessionLineup drop stale roster-mode
+ * Ins from club spares it is shown; see its note for why a partial list stays safe.
  */
 export function spareAnswerWaitlisted({ session, players = [], rsvps = [], playerId, now = new Date() }) {
   return lineupWithAnswer({ session, players, rsvps, playerId, status: 'in', now }).waitlistIds.includes(playerId);

@@ -37,7 +37,7 @@ import {
   spareAnswerWaitlisted,
   toDate,
 } from './sessionUtils';
-import { useSessionRsvps } from './useClubSessions';
+import { useSessionRsvpsState } from './useClubSessions';
 import { rosteredPlayerIds } from './playerUtils';
 import { TYPE_BADGE, formatSessionWhen, playedSession, sideFor, spareStatusLine } from './rsvpHelpers';
 import InOutButtons from './components/InOutButtons';
@@ -192,13 +192,17 @@ function UpcomingItem({ session: s, clubId, me, status, loaded, saving, error, s
   const label = TYPE_META[s.type]?.label || 'Session';
   const isSpare = resolveInvite(s, [me]).spareIds.includes(me.id);
   const capped = isSpare && Number(s.playersNeeded) > 0;
-  const rsvps = useSessionRsvps(clubId, capped ? s.id : null);
+  const { rsvps, loading: rsvpsLoading } = useSessionRsvpsState(clubId, capped ? s.id : null);
+  // A capped spare's In is stamped `waitlisted` from everyone else's answers, so until
+  // those have loaded ([] until then) an In would be stamped "not waitlisted" whatever
+  // the real lineup is. Hold the buttons (and the status line) until they arrive.
+  const waiting = capped && rsvpsLoading;
   // Projected with this page's own (possibly still saving) answer, so the line moves with
   // the button instead of lagging a round trip behind it.
   const position = capped
     ? lineupPosition(lineupWithAnswer({ session: s, players: [me], rsvps, playerId: me.id, status }), me.id)
     : { lineup: status, waitlistPosition: null };
-  const spareLine = loaded ? spareStatusLine({ isSpare, status, ...position }) : null;
+  const spareLine = loaded && !waiting ? spareStatusLine({ isSpare, status, ...position }) : null;
 
   return (
     <li className={cardQuiet}>
@@ -229,7 +233,7 @@ function UpcomingItem({ session: s, clubId, me, status, loaded, saving, error, s
           )}
           <InOutButtons
             value={status}
-            disabled={saving || !loaded}
+            disabled={saving || !loaded || waiting}
             onChange={(next) => onAnswer(s, next, capped ? rsvps : null)}
           />
           {error && <p className="mt-2 text-sm text-rose-300">{error}</p>}

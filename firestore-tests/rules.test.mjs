@@ -606,8 +606,10 @@ await t('self-RSVP re-answers the same status keeping the stored respondedAt',
     await assertSucceeds(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:s.data().respondedAt })); });
 await t('self-RSVP CANNOT move respondedAt to the past without a status change',
   ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:PAST })));
-await t('self-RSVP CANNOT restamp respondedAt without a status change',
-  ()=>assertFails(setDoc(doc(spare,SP), RSVP('ps','out'))));
+// A stale page or a double tap writes a fresh stamp for the status already saved. The
+// server clock can only move the player back, so it is allowed.
+await t('self-RSVP may restamp respondedAt with serverTimestamp without a status change',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','out'))));
 await t('self-RSVP CANNOT drop respondedAt without a status change',
   ()=>assertFails(setDoc(doc(spare,SP), { playerId:'ps', status:'out', via:'app' })));
 // An RSVP from before the field existed has no stamp to keep.

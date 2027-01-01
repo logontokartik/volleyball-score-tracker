@@ -33,7 +33,7 @@ import {
   playerMatchesName,
   validatePlayerInput,
 } from './playerUtils';
-import { inviteRole, spareSectionPlayers, withInviteRole } from './sessionForm';
+import { inviteRole, searchPickLabel, spareSectionPlayers, withInviteRole } from './sessionForm';
 
 const inputCls = 'border border-gray-300 p-2 rounded w-full min-h-[44px] bg-white';
 const labelCls = 'block text-sm font-medium text-gray-700 mb-1';
@@ -111,16 +111,13 @@ export default function SessionInviteFields({ form, setField, update, players, i
   // Picking someone already on the roster from the search: in either mode they start as a
   // spare (the search is how outsiders get added, and a spare is the lighter ask); in
   // "Pick players" the row below then offers Regular. Someone already assigned is left as
-  // they are — a second tap on the search result must not demote a regular.
+  // they are — a second tap on the search result must not demote a regular. In "Whole
+  // roster" a non-spare player is a regular by default (not on any list), so the tap does
+  // move them out of the regulars; searchPickLabel labels that "Move to spares".
   const pickPlayer = (player) => {
     if (inviteRole(form, player.id) === 'none') setRole(player.id, 'spare');
   };
-  const playerAction = (player) => {
-    const role = inviteRole(form, player.id);
-    if (role === 'regular') return 'Regular';
-    if (role === 'spare') return 'Spare ✓';
-    return 'Add as spare';
-  };
+  const playerAction = (player) => searchPickLabel(form, player);
 
   const addFromProfile = async (profile) => {
     // The suggestions already file a linked profile under "on this roster"; this covers a

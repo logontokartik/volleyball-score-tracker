@@ -492,9 +492,9 @@ export default function SessionDetailPage() {
   const writeRsvp = async (playerId, status, via) => {
     const previous = rsvps.find((r) => (r.playerId || r.id) === playerId) || null;
     // A player re-tapping the answer they already gave writes nothing, as in My sessions.
-    // The rules require a self-answer with an unchanged status to keep the stored
-    // `respondedAt`, and right after an answer that stamp is still a pending
-    // serverTimestamp (null in the local snapshot), so the write would be refused.
+    // Right after an answer the stored `respondedAt` is still a pending serverTimestamp
+    // (null in the local snapshot), so a write now would restamp it — which the rules
+    // allow, but which would send a waitlisted spare to the back for nothing.
     if (via === 'app' && previous?.status === status) return;
     setBusyId(playerId);
     setError('');

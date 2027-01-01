@@ -61,6 +61,23 @@ export function inviteRole(form, id) {
 }
 
 /**
+ * The action label next to a roster player found by the invite editor's search; tapping
+ * it makes them a spare if they are not assigned yet.
+ *
+ * In "Whole roster" a player who is not a club spare is a regular already — invited by
+ * the roster itself, not by any list on the form — so the tap takes them OUT of the
+ * regulars. "Add as spare" would read as inviting someone new; "Move to spares" says
+ * what actually happens.
+ */
+export function searchPickLabel(form, player) {
+  const role = inviteRole(form, player.id);
+  if (role === 'regular') return 'Regular';
+  if (role === 'spare') return 'Spare ✓';
+  if (form.invite !== 'custom' && !player.isSpare) return 'Move to spares';
+  return 'Add as spare';
+}
+
+/**
  * The form's `{ invitedPlayerIds, spareIds }` with `id` set to `role`. The two lists are
  * kept mutually exclusive here, at the point of the tap, so what the admin sees is what is
  * saved — resolveInvite would otherwise quietly treat a both-listed player as a regular.

@@ -3,6 +3,7 @@ import {
   formFromSeries,
   inviteRole,
   inviteSummary,
+  searchPickLabel,
   seriesFromForm,
   spareSectionPlayers,
   withInviteRole,
@@ -33,6 +34,23 @@ describe('withInviteRole / inviteRole', () => {
     expect(inviteRole(roster, 'a')).toBe('none');
     expect(inviteRole(roster, 'c')).toBe('spare');
     expect(inviteRole(roster, 'z')).toBe('none');
+  });
+});
+
+describe('searchPickLabel', () => {
+  const roster = { invite: 'roster', invitedPlayerIds: [], spareIds: ['s'] };
+  const custom = { invite: 'custom', invitedPlayerIds: ['r'], spareIds: ['s'] };
+
+  it('roster mode: a regular found by search is moved, not added', () => {
+    expect(searchPickLabel(roster, { id: 'r' })).toBe('Move to spares');
+    expect(searchPickLabel(roster, { id: 'c', isSpare: true })).toBe('Add as spare');
+    expect(searchPickLabel(roster, { id: 's' })).toBe('Spare ✓');
+  });
+
+  it('custom mode: unassigned players are added as spares; assigned ones show their role', () => {
+    expect(searchPickLabel(custom, { id: 'x' })).toBe('Add as spare');
+    expect(searchPickLabel(custom, { id: 'r' })).toBe('Regular');
+    expect(searchPickLabel(custom, { id: 's' })).toBe('Spare ✓');
   });
 });
 

@@ -8,6 +8,7 @@ import {
   resolveInvitedIds,
   resolveInvite,
   sessionLineup,
+  waitlistResets,
   spareAnswerWaitlisted,
   answerRespondedAt,
   lineupWithAnswer,
@@ -437,10 +438,43 @@ describe('sessionLineup', () => {
   test('an admin-marked In for someone not invited counts toward the cap', () => {
     const l = sessionLineup({
       session: { ...session, playersNeeded: 3 },
-      rsvps: [rsvp('r1', 'in', 0), rsvp('guest', 'in', 1), rsvp('s1', 'in', 2), rsvp('s2', 'in', 3)],
+      rsvps: [rsvp('r1', 'in', 0), { ...rsvp('guest', 'in', 1), via: 'admin' }, rsvp('s1', 'in', 2), rsvp('s2', 'in', 3)],
     });
     expect(l.inIds).toEqual(['r1', 'guest', 's1']);
     expect(l.waitlistIds).toEqual(['s2']);
+  });
+
+  test('a stale self-answered In from someone no longer invited is ignored, not uncapped', () => {
+    // s9 said In as a spare, then was taken off spareIds; their answer says via 'app'.
+    const l = sessionLineup({
+      session: { ...session, playersNeeded: 3 },
+      rsvps: [rsvp('r1', 'in', 0), { ...rsvp('s9', 'in', 1), via: 'app' }, rsvp('s1', 'in', 2), rsvp('s2', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['r1', 's1', 's2']);
+    expect(l.waitlistIds).toEqual([]);
+    expect(l.outIds).toEqual([]);
+  });
+
+  test('roster mode: an In from a newly ticked club spare is dropped, an Out still listed', () => {
+    const players = [{ id: 'a' }, { id: 'b', isSpare: true }, { id: 'c', isSpare: true }, { id: 's1', isSpare: true }];
+    const l = sessionLineup({
+      session: { invite: 'roster', spareIds: ['s1'], playersNeeded: 2 },
+      players,
+      rsvps: [rsvp('a', 'in', 0), { ...rsvp('b', 'in', 1), via: 'link' }, rsvp('c', 'out', 2), rsvp('s1', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['a', 's1']);
+    expect(l.waitlistIds).toEqual([]);
+    expect(l.outIds).toEqual(['c']);
+  });
+
+  test('roster mode with only one player doc (My sessions, /api/rsvp): other Ins still count', () => {
+    const l = sessionLineup({
+      session: { invite: 'roster', spareIds: ['s1'], playersNeeded: 2 },
+      players: [{ id: 's1', isSpare: true }],
+      rsvps: [rsvp('a', 'in', 0), rsvp('b', 'in', 1), rsvp('s1', 'in', 2)],
+    });
+    expect(l.inIds).toEqual(['a', 'b']);
+    expect(l.waitlistIds).toEqual(['s1']);
   });
 
   test('short counts the Ins still wanted; spares with no answer are listed separately', () => {
@@ -477,6 +511,29 @@ describe('sessionLineup', () => {
     expect(l.regularIds).toEqual(['a', 'b']);
     expect(l.inIds).toEqual(['a', 'b']);
     expect(l.waitlistIds).toEqual(['c']);
+  });
+});
+
+describe('waitlistResets', () => {
+  const t = (min) => new Date(Date.UTC(2027, 0, 1, 12, min));
+  const session = { invite: 'custom', invitedPlayerIds: ['r1', 'r2'], spareIds: ['s1', 's2'], playersNeeded: 2 };
+  const rsvp = (playerId, min, extra = {}) => ({ playerId, status: 'in', respondedAt: t(min), ...extra });
+
+  test('a confirmed spare bumped by a later regular In is reset', () => {
+    const rsvps = [rsvp('r1', 0), rsvp('s1', 1, { waitlisted: false }), rsvp('r2', 2)];
+    expect(waitlistResets({ session, rsvps })).toEqual(['s1']);
+  });
+
+  test('a spare notified before is reset even when already stamped waitlisted', () => {
+    const rsvps = [rsvp('r1', 0), rsvp('r2', 1), rsvp('s1', 2, { waitlisted: true })];
+    expect(waitlistResets({ session: { ...session, waitlistNotifiedIds: ['s1'] }, rsvps })).toEqual(['s1']);
+  });
+
+  test('nothing to do once reset, or for spares who are In', () => {
+    const bumped = [rsvp('r1', 0), rsvp('r2', 1), rsvp('s1', 2, { waitlisted: true })];
+    expect(waitlistResets({ session, rsvps: bumped })).toEqual([]);
+    const room = [rsvp('r1', 0), rsvp('s1', 1, { waitlisted: false })];
+    expect(waitlistResets({ session: { ...session, waitlistNotifiedIds: ['s1'] }, rsvps: room })).toEqual([]);
   });
 });
 
