@@ -13,10 +13,11 @@
 // that write carries the account's `uid` and no contact row at all, because the club
 // never learns the account's email (see addFromProfile).
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { deleteField, doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
+import { deleteField, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db } from './firebase';
 import { useAuth } from './AuthContext';
-import { playerContactDoc, playerDoc, playersCol } from './clubPaths';
+import { playerContactDoc, playerDoc } from './clubPaths';
+import { addPlayer, addPlayerFromProfile, addToBatch, notifyAdded, publicFields } from './addRosterPlayer';
 import ConfirmDialog from './components/ConfirmDialog';
 import PlayerNameSearch from './PlayerNameSearch';
 import {
@@ -27,7 +28,6 @@ import {
   normalizePlayerEmail,
   normalizePlayerInput,
   parseBulkPlayers,
-  playerFromProfile,
   validatePlayerInput,
 } from './playerUtils';
 import {
@@ -39,34 +39,10 @@ import {
   secondaryButtonClass,
 } from './communityUi';
 
-const EMPTY_FORM = { name: '', position: '', email: '', phone: '', isManager: false };
+const EMPTY_FORM = { name: '', position: '', email: '', phone: '', isManager: false, isSpare: false };
 
 // Two writes per player, so 200 players is 400 of a batch's 500-write ceiling.
 const ROWS_PER_BATCH = 200;
-
-function publicFields(clean) {
-  return {
-    name: clean.name,
-    nameLower: clean.nameLower,
-    position: clean.position,
-    isManager: clean.isManager,
-    updatedAt: serverTimestamp(),
-  };
-}
-
-/** Add a new player (and contact row, if there is anything private to store) to a batch. */
-function addToBatch(batch, clubId, clean) {
-  const ref = doc(playersCol(clubId));
-  batch.set(ref, { ...publicFields(clean), createdAt: serverTimestamp() });
-  // No email and no phone, no contact document at all — an empty private row says nothing.
-  if (clean.email || clean.phone) {
-    const contact = { updatedAt: serverTimestamp() };
-    if (clean.email) contact.email = clean.email;
-    if (clean.phone) contact.phone = clean.phone;
-    batch.set(playerContactDoc(clubId, ref.id), contact);
-  }
-  return ref.id;
-}
 
 /**
  * Save an edit. `previous` is the contact row as the form showed it; only the private
@@ -76,7 +52,14 @@ function addToBatch(batch, clubId, clean) {
  */
 async function updatePlayer(clubId, playerId, clean, previous) {
   const batch = writeBatch(db);
-  batch.set(playerDoc(clubId, playerId), publicFields(clean), { merge: true });
+  // `isSpare` is either `true` or absent — never written as false — so the roster-mode
+  // invite rule's `notClubSpare` (absent, or not true) and every other reader see one
+  // shape for "regular": the same one as a player who predates spares.
+  batch.set(
+    playerDoc(clubId, playerId),
+    { ...publicFields(clean), isSpare: clean.isSpare ? true : deleteField() },
+    { merge: true }
+  );
   const changed = {};
   if (clean.email !== (previous?.email || '')) changed.email = clean.email || deleteField();
   if (clean.phone !== (previous?.phone || '')) changed.phone = clean.phone || deleteField();
@@ -143,7 +126,9 @@ function PlayerForm({
       setError(problem);
       return;
     }
-    const clean = normalizePlayerInput(form);
+    // isSpare rides along outside normalizePlayerInput: only the edit form offers it (an
+    // add here stays a regular), and updatePlayer is the only writer that reads it.
+    const clean = { ...normalizePlayerInput(form), isSpare: form.isSpare === true };
     const emailChanged = clean.email !== normalizePlayerEmail(initial?.email);
     if (clean.email && emailChanged) {
       // An unloaded contacts map would say "nobody uses that address" about everyone.
@@ -240,6 +225,17 @@ function PlayerForm({
         />
         Manager <span className="text-xs text-slate-400">· shown on the public roster</span>
       </label>
+      {!adding && (
+        <label className="flex min-h-[44px] items-center gap-3 text-sm text-slate-200">
+          <input
+            type="checkbox"
+            checked={form.isSpare === true}
+            onChange={(e) => setForm((f) => ({ ...f, isSpare: e.target.checked }))}
+            className="h-5 w-5 accent-amber-500"
+          />
+          Club spare <span className="text-xs text-slate-400">· not invited with the whole roster</span>
+        </label>
+      )}
       {error && <p className="text-sm text-red-300">{error}</p>}
       <div className="flex gap-2">
         <button type="submit" disabled={busy} className={`${primaryButtonClass} flex-1`}>
@@ -409,29 +405,6 @@ function BulkAdd({ clubId, players, contacts, contactsLoaded, onDone }) {
 }
 
 /**
- * Tell the person they were added, server-side (the club never sees their address).
- * Resolves to '' on success or to the reason it did not go out — never throws, because
- * the add has already happened and stands either way.
- */
-async function notifyAdded(user, clubId, playerId) {
-  try {
-    const res = await fetch('/api/notify-added', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${await user.getIdToken()}`,
-      },
-      body: JSON.stringify({ club: clubId, playerId }),
-    });
-    if (res.ok) return '';
-    const body = await res.json().catch(() => ({}));
-    return body.error || 'the email service did not answer';
-  } catch {
-    return 'no connection';
-  }
-}
-
-/**
  * The "add players" panel above the roster: closed by default so the roster itself is
  * what an admin sees first, with one-player and bulk-paste modes behind it.
  *
@@ -459,9 +432,7 @@ export default function RosterAdminPanel({ clubId, players, contacts, contactsLo
     setError('');
     setNotice(null);
     try {
-      const batch = writeBatch(db);
-      addToBatch(batch, clubId, clean);
-      await batch.commit();
+      await addPlayer(clubId, clean);
       return true;
     } catch (e) {
       setError(e?.message || 'Could not add that player.');
@@ -485,20 +456,16 @@ export default function RosterAdminPanel({ clubId, players, contacts, contactsLo
     setBusyUid(profile.id);
     setError('');
     setNotice(null);
-    const ref = doc(playersCol(clubId));
+    let playerId;
     try {
-      await setDoc(ref, {
-        ...playerFromProfile(profile),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      playerId = await addPlayerFromProfile(clubId, profile);
     } catch (e) {
       setError(e?.message || 'Could not add that player.');
       setBusyUid('');
       return;
     }
     const name = profile.displayName || 'them';
-    const problem = await notifyAdded(user, clubId, ref.id);
+    const problem = await notifyAdded(user, clubId, playerId);
     setNotice(
       problem
         ? { ok: false, text: `Added ${name}. We could not email them (${problem}) — they will still see the club when they sign in.` }
@@ -677,6 +644,7 @@ export function PlayerAdminActions({ clubId, player, players, contacts, contacts
                 email: contact?.email || '',
                 phone: contact?.phone || '',
                 isManager: !!player.isManager,
+                isSpare: player.isSpare === true,
               }}
               editingId={player.id}
               submitLabel="Save"
