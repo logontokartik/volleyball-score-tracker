@@ -547,6 +547,61 @@ await t('unlinked user CANNOT answer for a linked player',
 await t('unlinked user CANNOT delete an rsvp',   ()=>assertFails(deleteDoc(doc(outsid,'clubs/gvbl/sessions/s1/rsvps/pu'))));
 await t('signed out CANNOT answer',              ()=>assertFails(setDoc(doc(anon,'clubs/gvbl/sessions/s1/rsvps/pu'), RSVP('pu','in'))));
 
+console.log('\n--- session spares, players needed and the waitlist flag ---');
+// `ps` is a CLUB spare (isSpare:true) linked to account `sp`. Club spares are left out of
+// "Whole roster", so they may self-answer only where a session lists them in `spareIds`
+// (the rules mirror resolveInvite in src/sessionUtils.js). `pl` (account `lk`) is a
+// regular with no isSpare field at all, like nearly every existing player doc.
+const spare = ctx('sp','spare@example.com');
+await env.withSecurityRulesDisabled(async (c) => {
+  const d = c.firestore();
+  await setDoc(doc(d,'clubs/gvbl/players/ps'), { name:'Sid', nameLower:'sid', uid:'sp', isSpare:true });
+  await setDoc(doc(d,'clubs/gvbl/sessions/scustomsp'), { ...SESSION, invite:'custom', invitedPlayerIds:['pu'], spareIds:['ps'], playersNeeded:12 });
+  await setDoc(doc(d,'clubs/gvbl/sessions/srostersp'), { ...SESSION, invite:'roster', invitedPlayerIds:[], spareIds:['ps'], playersNeeded:12 });
+});
+await t('listed spare says In on a custom session',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), RSVP('ps','in'))));
+await t('listed spare says In on a whole-roster session',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/srostersp/rsvps/ps'), RSVP('ps','in'))));
+await t('listed spare withdraws from a whole-roster session',
+  ()=>assertSucceeds(deleteDoc(doc(spare,'clubs/gvbl/sessions/srostersp/rsvps/ps'))));
+await t('club spare NOT listed CANNOT answer a whole-roster session',
+  ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/sroster/rsvps/ps'), RSVP('ps','in'))));
+await t('club spare NOT listed CANNOT answer a custom session',
+  ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/scustom/rsvps/ps'), RSVP('ps','in'))));
+await t('regular (no isSpare) still answers a whole-roster session with spares',
+  ()=>assertSucceeds(setDoc(doc(linked,'clubs/gvbl/sessions/srostersp/rsvps/pl'), RSVP('pl','in'))));
+await t('self-RSVP may carry waitlisted: true',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:true })));
+await t('self-RSVP may carry waitlisted: false',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:false })));
+await t('self-RSVP CANNOT carry a non-bool waitlisted',
+  ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:'yes' })));
+await t('admin writes spareIds + playersNeeded on a series',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/series/sr1'), { spareIds:['ps'], playersNeeded:12 })));
+await t('admin writes spareIds + playersNeeded on a session',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/sessions/s1'), { spareIds:['ps'], playersNeeded:10 })));
+await t('scorer CANNOT write spareIds on a session',
+  ()=>assertFails(updateDoc(doc(gScore,'clubs/gvbl/sessions/s1'), { spareIds:['pu'] })));
+await t('scorer CANNOT write playersNeeded on a session',
+  ()=>assertFails(updateDoc(doc(gScore,'clubs/gvbl/sessions/s1'), { playersNeeded:4 })));
+// waitlistNotifiedIds is the promotion email's once-only record, written by the cron
+// with the Admin SDK. No client but an admin may touch it.
+await t('scorer CANNOT write waitlistNotifiedIds',
+  ()=>assertFails(updateDoc(doc(gScore,'clubs/gvbl/sessions/s1'), { waitlistNotifiedIds:['ps'] })));
+await t('linked player CANNOT write waitlistNotifiedIds',
+  ()=>assertFails(updateDoc(doc(spare,'clubs/gvbl/sessions/scustomsp'), { waitlistNotifiedIds:['ps'] })));
+// isSpare is admin-written like the rest of players/. A club spare clearing their own
+// flag would put themselves into every whole-roster session.
+await t('linked club spare CANNOT clear their own isSpare',
+  ()=>assertFails(updateDoc(doc(spare,'clubs/gvbl/players/ps'), { isSpare:false })));
+await t('linked player CANNOT set their own isSpare',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pl'), { isSpare:true })));
+await t('linked club spare CANNOT clear isSpare while leaving',
+  ()=>assertFails(updateDoc(doc(spare,'clubs/gvbl/players/ps'), { uid:deleteField(), leftAt:serverTimestamp(), isSpare:false })));
+await t('admin toggles isSpare',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/players/pu'), { isSpare:true })));
+
 // Account linking is server-side only. If a client could write `uid` onto a player, the
 // self-RSVP rule above would let anyone claim any roster spot.
 await t('user CANNOT link themselves to an unlinked player',
