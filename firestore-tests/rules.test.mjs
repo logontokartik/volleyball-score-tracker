@@ -1,6 +1,6 @@
 import fs from 'fs';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, deleteField, writeBatch, collectionGroup, query, where, getDocs, orderBy, startAt, endAt, limit, serverTimestamp } from 'firebase/firestore';
+import { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, deleteField, writeBatch, collectionGroup, query, where, getDocs, orderBy, startAt, endAt, limit, serverTimestamp, Timestamp } from 'firebase/firestore';
 
 const env = await initializeTestEnvironment({
   projectId: 'demo-clubs',
@@ -546,6 +546,106 @@ await t('unlinked user CANNOT answer for a linked player',
   ()=>assertFails(setDoc(doc(outsid,'clubs/gvbl/sessions/s1/rsvps/pl'), RSVP('pl','in'))));
 await t('unlinked user CANNOT delete an rsvp',   ()=>assertFails(deleteDoc(doc(outsid,'clubs/gvbl/sessions/s1/rsvps/pu'))));
 await t('signed out CANNOT answer',              ()=>assertFails(setDoc(doc(anon,'clubs/gvbl/sessions/s1/rsvps/pu'), RSVP('pu','in'))));
+
+console.log('\n--- session spares, players needed and the waitlist flag ---');
+// `ps` is a CLUB spare (isSpare:true) linked to account `sp`. Club spares are left out of
+// "Whole roster", so they may self-answer only where a session lists them in `spareIds`
+// (the rules mirror resolveInvite in src/sessionUtils.js). `pl` (account `lk`) is a
+// regular with no isSpare field at all, like nearly every existing player doc.
+const spare = ctx('sp','spare@example.com');
+await env.withSecurityRulesDisabled(async (c) => {
+  const d = c.firestore();
+  await setDoc(doc(d,'clubs/gvbl/players/ps'), { name:'Sid', nameLower:'sid', uid:'sp', isSpare:true });
+  await setDoc(doc(d,'clubs/gvbl/sessions/scustomsp'), { ...SESSION, invite:'custom', invitedPlayerIds:['pu'], spareIds:['ps'], playersNeeded:12 });
+  await setDoc(doc(d,'clubs/gvbl/sessions/srostersp'), { ...SESSION, invite:'roster', invitedPlayerIds:[], spareIds:['ps'], playersNeeded:12 });
+});
+await t('listed spare says In on a custom session',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), RSVP('ps','in'))));
+await t('listed spare says In on a whole-roster session',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/srostersp/rsvps/ps'), RSVP('ps','in'))));
+await t('listed spare withdraws from a whole-roster session',
+  ()=>assertSucceeds(deleteDoc(doc(spare,'clubs/gvbl/sessions/srostersp/rsvps/ps'))));
+await t('club spare NOT listed CANNOT answer a whole-roster session',
+  ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/sroster/rsvps/ps'), RSVP('ps','in'))));
+await t('club spare NOT listed CANNOT answer a custom session',
+  ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/scustom/rsvps/ps'), RSVP('ps','in'))));
+await t('regular (no isSpare) still answers a whole-roster session with spares',
+  ()=>assertSucceeds(setDoc(doc(linked,'clubs/gvbl/sessions/srostersp/rsvps/pl'), RSVP('pl','in'))));
+// Each waitlisted case starts from no doc: re-answering the same status must keep the
+// stored respondedAt (see below), and these cases are about the flag, not the stamp.
+const clearRsvp = (path) => env.withSecurityRulesDisabled((c) => deleteDoc(doc(c.firestore(), path)));
+await clearRsvp('clubs/gvbl/sessions/scustomsp/rsvps/ps');
+await t('self-RSVP may carry waitlisted: true',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:true })));
+await clearRsvp('clubs/gvbl/sessions/scustomsp/rsvps/ps');
+await t('self-RSVP may carry waitlisted: false',
+  ()=>assertSucceeds(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:false })));
+await t('self-RSVP CANNOT carry a non-bool waitlisted',
+  ()=>assertFails(setDoc(doc(spare,'clubs/gvbl/sessions/scustomsp/rsvps/ps'), { ...RSVP('ps','in'), waitlisted:'yes' })));
+
+console.log('\n--- self-RSVP respondedAt is the server clock (the waitlist order) ---');
+// sessionLineup orders spares by respondedAt, so a self-answer may not choose its own: a
+// new answer carries request.time (serverTimestamp()), and re-answering the same status
+// keeps the stored stamp. Without this a spare could write last week's date and jump
+// everyone already waiting.
+const SP = 'clubs/gvbl/sessions/scustomsp/rsvps/ps';
+const PAST = Timestamp.fromDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+await clearRsvp(SP);
+await t('self-RSVP CANNOT create with a forged past respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','in'), respondedAt:PAST })));
+await t('self-RSVP CANNOT create without respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { playerId:'ps', status:'in', via:'app' })));
+await t('self-RSVP creates with serverTimestamp',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','in'))));
+await t('self-RSVP CANNOT change status with a forged past respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:PAST })));
+await t('self-RSVP changes status with serverTimestamp',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','out'))));
+await t('self-RSVP re-answers the same status keeping the stored respondedAt',
+  async ()=>{ const s = await getDoc(doc(spare,SP));
+    await assertSucceeds(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:s.data().respondedAt })); });
+await t('self-RSVP CANNOT move respondedAt to the past without a status change',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','out'), respondedAt:PAST })));
+// A stale page or a double tap writes a fresh stamp for the status already saved. The
+// server clock can only move the player back, so it is allowed.
+await t('self-RSVP may restamp respondedAt with serverTimestamp without a status change',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','out'))));
+await t('self-RSVP CANNOT drop respondedAt without a status change',
+  ()=>assertFails(setDoc(doc(spare,SP), { playerId:'ps', status:'out', via:'app' })));
+// An RSVP from before the field existed has no stamp to keep.
+await env.withSecurityRulesDisabled((c) => setDoc(doc(c.firestore(), SP), { playerId:'ps', status:'in', via:'app', uid:'sp' }));
+await t('unstamped RSVP re-answered without respondedAt',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), { playerId:'ps', status:'in', via:'app', uid:'sp' })));
+await t('unstamped RSVP CANNOT take a forged past respondedAt',
+  ()=>assertFails(setDoc(doc(spare,SP), { ...RSVP('ps','in'), respondedAt:PAST })));
+await t('unstamped RSVP re-answered with serverTimestamp',
+  ()=>assertSucceeds(setDoc(doc(spare,SP), RSVP('ps','in'))));
+await t('admin may still set any respondedAt',
+  ()=>assertSucceeds(setDoc(doc(gAdmin,SP), { ...RSVP('ps','in','admin'), respondedAt:PAST })));
+await t('admin writes spareIds + playersNeeded on a series',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/series/sr1'), { spareIds:['ps'], playersNeeded:12 })));
+await t('admin writes spareIds + playersNeeded on a session',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/sessions/s1'), { spareIds:['ps'], playersNeeded:10 })));
+await t('scorer CANNOT write spareIds on a session',
+  ()=>assertFails(updateDoc(doc(gScore,'clubs/gvbl/sessions/s1'), { spareIds:['pu'] })));
+await t('scorer CANNOT write playersNeeded on a session',
+  ()=>assertFails(updateDoc(doc(gScore,'clubs/gvbl/sessions/s1'), { playersNeeded:4 })));
+// waitlistNotifiedIds is the promotion email's once-only record, written by the cron
+// with the Admin SDK. No client but an admin may touch it.
+await t('scorer CANNOT write waitlistNotifiedIds',
+  ()=>assertFails(updateDoc(doc(gScore,'clubs/gvbl/sessions/s1'), { waitlistNotifiedIds:['ps'] })));
+await t('linked player CANNOT write waitlistNotifiedIds',
+  ()=>assertFails(updateDoc(doc(spare,'clubs/gvbl/sessions/scustomsp'), { waitlistNotifiedIds:['ps'] })));
+// isSpare is admin-written like the rest of players/. A club spare clearing their own
+// flag would put themselves into every whole-roster session.
+await t('linked club spare CANNOT clear their own isSpare',
+  ()=>assertFails(updateDoc(doc(spare,'clubs/gvbl/players/ps'), { isSpare:false })));
+await t('linked player CANNOT set their own isSpare',
+  ()=>assertFails(updateDoc(doc(linked,'clubs/gvbl/players/pl'), { isSpare:true })));
+await t('linked club spare CANNOT clear isSpare while leaving',
+  ()=>assertFails(updateDoc(doc(spare,'clubs/gvbl/players/ps'), { uid:deleteField(), leftAt:serverTimestamp(), isSpare:false })));
+await t('admin toggles isSpare',
+  ()=>assertSucceeds(updateDoc(doc(gAdmin,'clubs/gvbl/players/pu'), { isSpare:true })));
 
 // Account linking is server-side only. If a client could write `uid` onto a player, the
 // self-RSVP rule above would let anyone claim any roster spot.

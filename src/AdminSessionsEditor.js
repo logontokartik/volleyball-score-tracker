@@ -27,8 +27,9 @@ import { rsvpsCol, seriesCol, seriesDoc, sessionDoc, sessionsCol } from './clubP
 import { SESSION_TYPES, TYPE_META, buildSessionFromSeries, planSeriesSync } from './sessionUtils';
 import { useClubPlayerList, useClubSeries } from './useClubSessions';
 import ConfirmDialog from './components/ConfirmDialog';
+import SessionInviteFields from './SessionInviteFields';
+import { emptySeriesForm, formFromSeries, inviteSummary, seriesFromForm, todayStr } from './sessionForm';
 
-const DEFAULT_TZ = 'America/New_York';
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const WEEKDAYS_LONG = ['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays'];
 // The zones a New England club might plausibly need; the field still accepts any IANA name.
@@ -40,76 +41,6 @@ const btnCls =
   'text-sm bg-white border px-3 py-2 rounded-lg min-h-[44px] hover:bg-gray-50 disabled:opacity-50';
 const primaryCls =
   'text-sm bg-gray-900 text-white px-4 py-2 rounded-lg min-h-[44px] font-semibold hover:bg-gray-800 disabled:opacity-50';
-
-function todayStr() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-function emptySeriesForm() {
-  return {
-    type: 'scrimmage',
-    title: '',
-    weekdays: [],
-    startTime: '19:00',
-    durationMin: '120',
-    location: '',
-    timezone: DEFAULT_TZ,
-    startDate: todayStr(),
-    endDate: '',
-    invite: 'roster',
-    invitedPlayerIds: [],
-    reminderHours: '24',
-    active: true,
-  };
-}
-
-function formFromSeries(s) {
-  return {
-    ...emptySeriesForm(),
-    ...s,
-    weekdays: [...(s.weekdays || [])],
-    invitedPlayerIds: [...(s.invitedPlayerIds || [])],
-    durationMin: String(s.durationMin ?? ''),
-    reminderHours: String(s.reminderHours ?? ''),
-  };
-}
-
-/** The document written for a series, from the form. '' when valid, else a message. */
-function seriesFromForm(form) {
-  const series = {
-    type: SESSION_TYPES.includes(form.type) ? form.type : 'scrimmage',
-    title: form.title.trim(),
-    weekdays: [...new Set(form.weekdays.map(Number))].sort((a, b) => a - b),
-    startTime: form.startTime,
-    durationMin: Number(form.durationMin) || 0,
-    location: form.location.trim(),
-    timezone: form.timezone.trim() || DEFAULT_TZ,
-    startDate: form.startDate,
-    endDate: form.endDate || '',
-    invite: form.invite === 'custom' ? 'custom' : 'roster',
-    invitedPlayerIds: form.invite === 'custom' ? [...form.invitedPlayerIds] : [],
-    reminderHours: Number(form.reminderHours) || 0,
-    active: form.active !== false,
-  };
-  let error = '';
-  if (!series.weekdays.length) error = 'Pick at least one weekday.';
-  else if (!/^\d{1,2}:\d{2}$/.test(series.startTime)) error = 'Pick a start time.';
-  else if (!series.startDate) error = 'Pick a start date.';
-  else if (series.endDate && series.endDate < series.startDate) error = 'The end date is before the start date.';
-  else if (series.invite === 'custom' && !series.invitedPlayerIds.length) error = 'Pick at least one player to invite.';
-  else {
-    // An unknown zone makes Intl throw deep inside the recurrence engine; catch it here
-    // where the message can say which field is wrong.
-    try {
-      new Intl.DateTimeFormat('en-US', { timeZone: series.timezone });
-    } catch {
-      error = `"${series.timezone}" is not a time zone name (e.g. America/New_York).`;
-    }
-  }
-  return { series, error };
-}
 
 /** Queue a planSeriesSync result onto a batch, converting Dates to client Timestamps. */
 function applyPlan(batch, clubId, plan) {
@@ -173,26 +104,8 @@ function describeSeries(s) {
   return [days, time, s.location].filter(Boolean).join(' · ');
 }
 
-function PlayerPicker({ players, selected, onChange }) {
-  const set = new Set(selected);
-  const toggle = (id) => onChange(set.has(id) ? selected.filter((x) => x !== id) : [...selected, id]);
-  if (!players.length) {
-    return <p className="text-sm text-gray-600">No players on the roster yet.</p>;
-  }
-  return (
-    <div className="max-h-56 overflow-y-auto rounded border border-gray-200 divide-y">
-      {players.map((p) => (
-        <label key={p.id} className="flex items-center gap-3 px-3 min-h-[44px] cursor-pointer hover:bg-gray-50">
-          <input type="checkbox" checked={set.has(p.id)} onChange={() => toggle(p.id)} className="h-4 w-4" />
-          <span className="text-sm">{p.name}</span>
-        </label>
-      ))}
-    </div>
-  );
-}
-
 /** Fields both forms share: type, title, time, duration, location, invites, reminder. */
-function CommonFields({ form, setField, players, idPrefix }) {
+function CommonFields({ form, setField, update, players, idPrefix }) {
   return (
     <>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -273,42 +186,13 @@ function CommonFields({ form, setField, players, idPrefix }) {
           />
         </div>
       </div>
-      <fieldset>
-        <legend className={labelCls}>Invite</legend>
-        <div className="flex flex-wrap gap-2 mb-2">
-          {[
-            ['roster', 'Whole roster'],
-            ['custom', 'Pick players'],
-          ].map(([value, label]) => (
-            <label
-              key={value}
-              className={`flex items-center gap-2 px-3 min-h-[44px] rounded-lg border cursor-pointer ${
-                form.invite === value ? 'border-gray-900 bg-gray-100 font-semibold' : 'border-gray-300'
-              }`}
-            >
-              <input
-                type="radio"
-                name={`${idPrefix}-invite`}
-                value={value}
-                checked={form.invite === value}
-                onChange={() => setField('invite', value)}
-              />
-              <span className="text-sm">{label}</span>
-            </label>
-          ))}
-        </div>
-        {form.invite === 'roster' ? (
-          <p className="text-xs text-gray-500">
-            Everyone on the roster, including players added later.
-          </p>
-        ) : (
-          <PlayerPicker
-            players={players}
-            selected={form.invitedPlayerIds}
-            onChange={(ids) => setField('invitedPlayerIds', ids)}
-          />
-        )}
-      </fieldset>
+      <SessionInviteFields
+        form={form}
+        setField={setField}
+        update={update}
+        players={players}
+        idPrefix={idPrefix}
+      />
     </>
   );
 }
@@ -320,6 +204,7 @@ function SeriesForm({ initial, seriesId, players, onSaved, onCancel }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const setField = (key, value) => setForm((f) => ({ ...f, [key]: value }));
+  const update = (fn) => setForm((f) => ({ ...f, ...fn(f) }));
 
   const toggleDay = (d) =>
     setField('weekdays', form.weekdays.includes(d) ? form.weekdays.filter((x) => x !== d) : [...form.weekdays, d]);
@@ -378,7 +263,7 @@ function SeriesForm({ initial, seriesId, players, onSaved, onCancel }) {
           })}
         </div>
       </fieldset>
-      <CommonFields form={form} setField={setField} players={players} idPrefix="series" />
+      <CommonFields form={form} setField={setField} update={update} players={players} idPrefix="series" />
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
           <label className={labelCls} htmlFor="series-start">Start date</label>
@@ -424,15 +309,19 @@ function OneOffForm({ players, onSaved, onCancel }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const setField = (key, value) => setForm((f) => ({ ...f, [key]: value }));
+  const update = (fn) => setForm((f) => ({ ...f, ...fn(f) }));
 
   const save = async () => {
-    const { series } = seriesFromForm({ ...form, weekdays: [0] });
+    // The series validator with a stand-in weekday: the date field replaces the
+    // recurrence, and everything else (time, invites, the cap, the zone) is checked the
+    // same way for both forms.
+    const { series, error: invalid } = seriesFromForm({ ...form, weekdays: [0] });
     if (!form.date) {
       setError('Pick a date.');
       return;
     }
-    if (series.invite === 'custom' && !series.invitedPlayerIds.length) {
-      setError('Pick at least one player to invite.');
+    if (invalid) {
+      setError(invalid);
       return;
     }
     let data;
@@ -475,7 +364,7 @@ function OneOffForm({ players, onSaved, onCancel }) {
           onChange={(e) => setField('date', e.target.value)}
         />
       </div>
-      <CommonFields form={form} setField={setField} players={players} idPrefix="oneoff" />
+      <CommonFields form={form} setField={setField} update={update} players={players} idPrefix="oneoff" />
       {error && <p className="text-sm text-red-700">{error}</p>}
       <div className="flex flex-wrap gap-2">
         <button type="button" onClick={save} disabled={busy} className={primaryCls}>
@@ -648,7 +537,7 @@ export default function AdminSessionsEditor() {
                   <div className="text-xs text-gray-500">
                     {describeSeries(s)}
                     {s.endDate ? ` · until ${s.endDate}` : ''}
-                    {s.invite === 'custom' ? ` · ${(s.invitedPlayerIds || []).length} invited` : ' · whole roster'}
+                    {inviteSummary(s)}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">

@@ -5,7 +5,14 @@ import {
   parseRsvpLookup,
   parseRsvpRequest,
 } from './rsvpValidation';
-import { applyMyStatus, formatSessionWhen, playedSession, sideFor } from './rsvpHelpers';
+import {
+  applyMyStatus,
+  capHint,
+  formatSessionWhen,
+  playedSession,
+  sideFor,
+  spareStatusLine,
+} from './rsvpHelpers';
 
 const TOKEN = 'a'.repeat(48);
 
@@ -136,5 +143,34 @@ describe('applyMyStatus', () => {
     const next = applyMyStatus(sessions, 'b', 'in');
     expect(next[0]).toBe(sessions[0]);
     expect(next[1]).toBe(sessions[1]);
+  });
+});
+
+describe('capHint', () => {
+  it('is null with no cap', () => {
+    expect(capHint({ needed: 0, short: 0 })).toBeNull();
+    expect(capHint()).toBeNull();
+  });
+  it('says how many short, or Full, with the waitlist when there is one', () => {
+    expect(capHint({ needed: 12, short: 3 })).toEqual({ text: '3 short', full: false });
+    expect(capHint({ needed: 12, short: 0 })).toEqual({ text: 'Full', full: true });
+    expect(capHint({ needed: 12, short: 0, waitlist: 2 })).toEqual({ text: 'Full · 2 on the waitlist', full: true });
+  });
+});
+
+describe('spareStatusLine', () => {
+  it('says nothing to regulars', () => {
+    expect(spareStatusLine({ isSpare: false, status: 'in', lineup: 'in' })).toBeNull();
+  });
+  it('tells a spare where they stand', () => {
+    expect(spareStatusLine({ isSpare: true, status: null })).toBe("You're a spare: tap In if you can play.");
+    expect(spareStatusLine({ isSpare: true, status: 'in', lineup: 'in' })).toBe("You're in.");
+    expect(spareStatusLine({ isSpare: true, status: 'in', lineup: 'waitlist', waitlistPosition: 2 })).toBe(
+      "You're #2 on the waitlist — we'll email you if a spot opens."
+    );
+    expect(spareStatusLine({ isSpare: true, status: 'in', lineup: null })).toBe(
+      "Spare: we'll email you if a spot opens."
+    );
+    expect(spareStatusLine({ isSpare: true, status: 'out', lineup: 'out' })).toBe("You're a spare.");
   });
 });

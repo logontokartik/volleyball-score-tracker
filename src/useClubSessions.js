@@ -147,21 +147,32 @@ export function useSession(clubId, sessionId) {
  * listeners need no index and no rule beyond the public read the rsvps block already has.
  */
 export function useSessionRsvps(clubId, sessionId) {
-  const [rsvps, setRsvps] = useState([]);
+  return useSessionRsvpsState(clubId, sessionId).rsvps;
+}
+
+/**
+ * useSessionRsvps plus `loading`: true from the moment a session is asked for until its
+ * first snapshot arrives. Until then `rsvps` is [], which is indistinguishable from "no
+ * answers yet" — fine for a count, but not for a write that decides `waitlisted` from the
+ * other answers (My sessions), which must wait. The snapshot is tagged with the session
+ * it belongs to, so switching sessions reads as loading again rather than showing the
+ * previous session's answers.
+ */
+export function useSessionRsvpsState(clubId, sessionId) {
+  const key = clubId && sessionId ? `${clubId}/${sessionId}` : null;
+  const [state, setState] = useState({ key: null, rsvps: [] });
 
   useEffect(() => {
-    if (!clubId || !sessionId) {
-      setRsvps([]);
-      return undefined;
-    }
+    if (!key) return undefined;
     return onSnapshot(
       rsvpsCol(clubId, sessionId),
-      (snap) => setRsvps(snap.docs.map(withId)),
-      () => setRsvps([])
+      (snap) => setState({ key, rsvps: snap.docs.map(withId) }),
+      () => setState({ key, rsvps: [] })
     );
-  }, [clubId, sessionId]);
+  }, [clubId, sessionId, key]);
 
-  return rsvps;
+  const current = !!key && state.key === key;
+  return { rsvps: current ? state.rsvps : [], loading: !!key && !current };
 }
 
 /**

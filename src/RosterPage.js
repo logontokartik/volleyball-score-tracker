@@ -62,7 +62,16 @@ function Avatar({ name, photoURL }) {
 function NameBlock({ player, isClubAdmin }) {
   return (
     <span className="min-w-0">
-      <span className="block truncate font-semibold text-white">{player.name}</span>
+      <span className="flex min-w-0 items-center gap-2">
+        <span className="truncate font-semibold text-white">{player.name}</span>
+        {/* Shown to everyone, not just admins: a club spare answering a session link
+            should be able to see why they aren't on every "whole roster" invite. */}
+        {player.isSpare === true && (
+          <span className="shrink-0 rounded-md border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-200">
+            Spare
+          </span>
+        )}
+      </span>
       {player.isManager && (
         <span className="block text-xs font-medium text-amber-300/90">Manager</span>
       )}

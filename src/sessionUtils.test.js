@@ -6,6 +6,13 @@ import {
   planSeriesSync,
   rsvpCounts,
   resolveInvitedIds,
+  resolveInvite,
+  sessionLineup,
+  waitlistResets,
+  spareAnswerWaitlisted,
+  answerRespondedAt,
+  lineupWithAnswer,
+  lineupPosition,
   weekdayOf,
   TYPE_META,
   DEFAULT_TIMEZONE,
@@ -305,5 +312,360 @@ describe('rsvpCounts', () => {
       outIds: ['b'],
       unknownIds: ['c', 'd'],
     });
+  });
+});
+
+describe('spare fields on sessions', () => {
+  test('spareIds (deduped, order kept) and playersNeeded are copied in both invite modes', () => {
+    const roster = buildSessionFromSeries({ ...baseSeries, spareIds: ['s2', 's1', 's2', ''], playersNeeded: 12 }, 'ser1', '2026-12-22');
+    expect(roster).toMatchObject({ invite: 'roster', invitedPlayerIds: [], spareIds: ['s2', 's1'], playersNeeded: 12 });
+    const custom = buildSessionFromSeries(
+      { ...baseSeries, invite: 'custom', invitedPlayerIds: ['p1'], spareIds: ['s1'], playersNeeded: 6 },
+      'ser1',
+      '2026-12-22'
+    );
+    expect(custom).toMatchObject({ invite: 'custom', invitedPlayerIds: ['p1'], spareIds: ['s1'], playersNeeded: 6 });
+  });
+
+  test('missing or junk playersNeeded means no cap (0)', () => {
+    for (const v of [undefined, '', -3, 'abc', null]) {
+      expect(buildSessionFromSeries({ ...baseSeries, playersNeeded: v }, 'ser1', '2026-12-22').playersNeeded).toBe(0);
+    }
+    expect(buildSessionFromSeries({ ...baseSeries, playersNeeded: '10' }, 'ser1', '2026-12-22').playersNeeded).toBe(10);
+    expect(buildSessionFromSeries(baseSeries, 'ser1', '2026-12-22').spareIds).toEqual([]);
+  });
+});
+
+describe('resolveInvite', () => {
+  const roster = { invite: 'roster', invitedPlayerIds: [], spareIds: [] };
+  const players = [{ id: 'a' }, { id: 'b' }, { id: 'c', isSpare: true }, { id: 'd' }];
+
+  test('roster mode: listed spares are spares, not regulars', () => {
+    expect(resolveInvite({ ...roster, spareIds: ['b'] }, players)).toEqual({ regularIds: ['a', 'd'], spareIds: ['b'] });
+  });
+
+  test('roster mode: a club spare is left out unless listed in spareIds', () => {
+    expect(resolveInvite(roster, players)).toEqual({ regularIds: ['a', 'b', 'd'], spareIds: [] });
+    expect(resolveInvite({ ...roster, spareIds: ['c'] }, players)).toEqual({ regularIds: ['a', 'b', 'd'], spareIds: ['c'] });
+  });
+
+  test('custom mode: regulars are the picked list; someone picked and listed as spare is a regular', () => {
+    const s = { invite: 'custom', invitedPlayerIds: ['a', 'x'], spareIds: ['a', 'c'] };
+    expect(resolveInvite(s, players)).toEqual({ regularIds: ['a', 'x'], spareIds: ['c'] });
+  });
+
+  test('a session with no invite field uses its stored list', () => {
+    expect(resolveInvite({ invitedPlayerIds: ['a'], spareIds: ['b'] }, players)).toEqual({ regularIds: ['a'], spareIds: ['b'] });
+  });
+
+  test('spares are not filtered against the players given', () => {
+    expect(resolveInvite({ ...roster, spareIds: ['gone'] }, players).spareIds).toEqual(['gone']);
+  });
+});
+
+describe('resolveInvitedIds with bare ids (existing callers)', () => {
+  test('roster mode with no spares is unchanged', () => {
+    expect(resolveInvitedIds({ invite: 'roster' }, ['p1', 'p2'])).toEqual(['p1', 'p2']);
+  });
+
+  test('a single bare id stands in for the roster, as MySessionsView and /api/rsvp do', () => {
+    expect(resolveInvitedIds({ invite: 'roster', spareIds: [] }, ['p1']).includes('p1')).toBe(true);
+  });
+
+  test('listed spares are still invited, after the regulars', () => {
+    expect(resolveInvitedIds({ invite: 'roster', spareIds: ['p2', 's9'] }, ['p1', 'p2'])).toEqual(['p1', 'p2', 's9']);
+    expect(resolveInvitedIds({ invite: 'custom', invitedPlayerIds: ['p1'], spareIds: ['s9'] }, [])).toEqual(['p1', 's9']);
+  });
+
+  test('player objects: a club spare is not invited to a roster session unless listed', () => {
+    const players = [{ id: 'a' }, { id: 'c', isSpare: true }];
+    expect(resolveInvitedIds({ invite: 'roster' }, players)).toEqual(['a']);
+    expect(resolveInvitedIds({ invite: 'roster', spareIds: ['c'] }, players)).toEqual(['a', 'c']);
+  });
+});
+
+describe('sessionLineup', () => {
+  const t = (min) => new Date(Date.UTC(2027, 0, 1, 12, min));
+  const session = { invite: 'custom', invitedPlayerIds: ['r1', 'r2', 'r3'], spareIds: ['s1', 's2', 's3'], playersNeeded: 4 };
+  const rsvp = (playerId, status, min) => ({ playerId, status, respondedAt: min == null ? undefined : t(min) });
+
+  test('spares fill the room left by regulars in respondedAt order; the rest wait', () => {
+    const l = sessionLineup({
+      session,
+      rsvps: [rsvp('r1', 'in', 0), rsvp('r2', 'in', 1), rsvp('s2', 'in', 5), rsvp('s3', 'in', 7), rsvp('s1', 'in', 9)],
+    });
+    expect(l.inIds).toEqual(['r1', 'r2', 's2', 's3']);
+    expect(l.waitlistIds).toEqual(['s1']);
+    expect(l.unknownIds).toEqual(['r3']);
+    expect(l.spareUnknownIds).toEqual([]);
+    expect(l.regularIds).toEqual(['r1', 'r2', 'r3']);
+    expect(l.spareIds).toEqual(['s1', 's2', 's3']);
+    expect(l.needed).toBe(4);
+    expect(l.short).toBe(0);
+  });
+
+  test('regulars are never capped and push spares onto the waitlist', () => {
+    const l = sessionLineup({
+      session: { ...session, playersNeeded: 2 },
+      rsvps: [rsvp('s1', 'in', 0), rsvp('r1', 'in', 1), rsvp('r2', 'in', 2), rsvp('r3', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['r1', 'r2', 'r3']);
+    expect(l.waitlistIds).toEqual(['s1']);
+    expect(l.short).toBe(0);
+  });
+
+  test('a regular going Out promotes the first waitlisted spare', () => {
+    const before = [rsvp('r1', 'in', 0), rsvp('r2', 'in', 1), rsvp('r3', 'in', 2), rsvp('s1', 'in', 3), rsvp('s2', 'in', 4)];
+    expect(sessionLineup({ session, rsvps: before }).waitlistIds).toEqual(['s2']);
+    const after = before.map((r) => (r.playerId === 'r2' ? rsvp('r2', 'out', 1) : r));
+    const l = sessionLineup({ session, rsvps: after });
+    expect(l.inIds).toEqual(['r1', 'r3', 's1', 's2']);
+    expect(l.waitlistIds).toEqual([]);
+    expect(l.outIds).toEqual(['r2']);
+  });
+
+  test('no cap: every spare In is confirmed and short is 0', () => {
+    const l = sessionLineup({
+      session: { ...session, playersNeeded: 0 },
+      rsvps: [rsvp('r1', 'in', 0), rsvp('s1', 'in', 1), rsvp('s2', 'in', 2), rsvp('s3', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['r1', 's1', 's2', 's3']);
+    expect(l.waitlistIds).toEqual([]);
+    expect(l.needed).toBe(0);
+    expect(l.short).toBe(0);
+  });
+
+  test('an admin-marked In for someone not invited counts toward the cap', () => {
+    const l = sessionLineup({
+      session: { ...session, playersNeeded: 3 },
+      rsvps: [rsvp('r1', 'in', 0), { ...rsvp('guest', 'in', 1), via: 'admin' }, rsvp('s1', 'in', 2), rsvp('s2', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['r1', 'guest', 's1']);
+    expect(l.waitlistIds).toEqual(['s2']);
+  });
+
+  test('a stale self-answered In from someone no longer invited is ignored, not uncapped', () => {
+    // s9 said In as a spare, then was taken off spareIds; their answer says via 'app'.
+    const l = sessionLineup({
+      session: { ...session, playersNeeded: 3 },
+      rsvps: [rsvp('r1', 'in', 0), { ...rsvp('s9', 'in', 1), via: 'app' }, rsvp('s1', 'in', 2), rsvp('s2', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['r1', 's1', 's2']);
+    expect(l.waitlistIds).toEqual([]);
+    expect(l.outIds).toEqual([]);
+  });
+
+  test('roster mode: an In from a newly ticked club spare is dropped, an Out still listed', () => {
+    const players = [{ id: 'a' }, { id: 'b', isSpare: true }, { id: 'c', isSpare: true }, { id: 's1', isSpare: true }];
+    const l = sessionLineup({
+      session: { invite: 'roster', spareIds: ['s1'], playersNeeded: 2 },
+      players,
+      rsvps: [rsvp('a', 'in', 0), { ...rsvp('b', 'in', 1), via: 'link' }, rsvp('c', 'out', 2), rsvp('s1', 'in', 3)],
+    });
+    expect(l.inIds).toEqual(['a', 's1']);
+    expect(l.waitlistIds).toEqual([]);
+    expect(l.outIds).toEqual(['c']);
+  });
+
+  test('roster mode with only one player doc (My sessions, /api/rsvp): other Ins still count', () => {
+    const l = sessionLineup({
+      session: { invite: 'roster', spareIds: ['s1'], playersNeeded: 2 },
+      players: [{ id: 's1', isSpare: true }],
+      rsvps: [rsvp('a', 'in', 0), rsvp('b', 'in', 1), rsvp('s1', 'in', 2)],
+    });
+    expect(l.inIds).toEqual(['a', 'b']);
+    expect(l.waitlistIds).toEqual(['s1']);
+  });
+
+  test('short counts the Ins still wanted; spares with no answer are listed separately', () => {
+    const l = sessionLineup({ session, rsvps: [rsvp('r1', 'in', 0), rsvp('r2', 'out', 1), rsvp('s1', 'out', 2)] });
+    expect(l.inIds).toEqual(['r1']);
+    expect(l.short).toBe(3);
+    expect(l.outIds).toEqual(['r2', 's1']);
+    expect(l.unknownIds).toEqual(['r3']);
+    expect(l.spareUnknownIds).toEqual(['s2', 's3']);
+  });
+
+  test('Timestamp-like and ms respondedAt sort together; missing sorts last; ties by playerId', () => {
+    const l = sessionLineup({
+      session: { invite: 'custom', invitedPlayerIds: [], spareIds: ['s1', 's2', 's3', 's4', 's5'], playersNeeded: 1 },
+      rsvps: [
+        { playerId: 's5', status: 'in' },
+        { playerId: 's4', status: 'in', respondedAt: t(3).getTime() },
+        { playerId: 's3', status: 'in', respondedAt: { toDate: () => t(2) } },
+        { playerId: 's2', status: 'in', respondedAt: t(3) },
+        { playerId: 's1', status: 'in', respondedAt: null },
+      ],
+    });
+    expect(l.inIds).toEqual(['s3']);
+    expect(l.waitlistIds).toEqual(['s2', 's4', 's1', 's5']);
+  });
+
+  test('roster mode uses player docs: club spares only count as spares when listed', () => {
+    const players = [{ id: 'a' }, { id: 'b' }, { id: 'c', isSpare: true }, { id: 'd', isSpare: true }];
+    const l = sessionLineup({
+      session: { invite: 'roster', spareIds: ['c'], playersNeeded: 2 },
+      players,
+      rsvps: [rsvp('a', 'in', 0), rsvp('c', 'in', 1), rsvp('b', 'in', 2)],
+    });
+    expect(l.regularIds).toEqual(['a', 'b']);
+    expect(l.inIds).toEqual(['a', 'b']);
+    expect(l.waitlistIds).toEqual(['c']);
+  });
+});
+
+describe('waitlistResets', () => {
+  const t = (min) => new Date(Date.UTC(2027, 0, 1, 12, min));
+  const session = { invite: 'custom', invitedPlayerIds: ['r1', 'r2'], spareIds: ['s1', 's2'], playersNeeded: 2 };
+  const rsvp = (playerId, min, extra = {}) => ({ playerId, status: 'in', respondedAt: t(min), ...extra });
+
+  test('a confirmed spare bumped by a later regular In is reset', () => {
+    const rsvps = [rsvp('r1', 0), rsvp('s1', 1, { waitlisted: false }), rsvp('r2', 2)];
+    expect(waitlistResets({ session, rsvps })).toEqual(['s1']);
+  });
+
+  test('a spare notified before is reset even when already stamped waitlisted', () => {
+    const rsvps = [rsvp('r1', 0), rsvp('r2', 1), rsvp('s1', 2, { waitlisted: true })];
+    expect(waitlistResets({ session: { ...session, waitlistNotifiedIds: ['s1'] }, rsvps })).toEqual(['s1']);
+  });
+
+  test('nothing to do once reset, or for spares who are In', () => {
+    const bumped = [rsvp('r1', 0), rsvp('r2', 1), rsvp('s1', 2, { waitlisted: true })];
+    expect(waitlistResets({ session, rsvps: bumped })).toEqual([]);
+    const room = [rsvp('r1', 0), rsvp('s1', 1, { waitlisted: false })];
+    expect(waitlistResets({ session: { ...session, waitlistNotifiedIds: ['s1'] }, rsvps: room })).toEqual([]);
+  });
+});
+
+describe('spareAnswerWaitlisted', () => {
+  const t = (min) => new Date(Date.UTC(2027, 0, 1, 12, min));
+  const session = { invite: 'custom', invitedPlayerIds: ['r1', 'r2'], spareIds: ['s1', 's2'], playersNeeded: 3 };
+  const now = t(30);
+
+  test('true once the cap is reached, false while there is room', () => {
+    const rsvps = [
+      { playerId: 'r1', status: 'in', respondedAt: t(0) },
+      { playerId: 'r2', status: 'in', respondedAt: t(1) },
+    ];
+    expect(spareAnswerWaitlisted({ session, rsvps, playerId: 's1', now })).toBe(false);
+    const full = [...rsvps, { playerId: 's1', status: 'in', respondedAt: t(2) }];
+    expect(spareAnswerWaitlisted({ session, rsvps: full, playerId: 's2', now })).toBe(true);
+  });
+
+  test('only spares are ever waitlisted', () => {
+    const rsvps = [
+      { playerId: 's1', status: 'in', respondedAt: t(0) },
+      { playerId: 's2', status: 'in', respondedAt: t(1) },
+      { playerId: 'r1', status: 'in', respondedAt: t(2) },
+    ];
+    expect(spareAnswerWaitlisted({ session, rsvps, playerId: 'r2', now })).toBe(false);
+    expect(spareAnswerWaitlisted({ session, rsvps, playerId: 'guest', now })).toBe(false);
+  });
+
+  test('a spare re-answering In keeps their place; one switching from Out goes to the back', () => {
+    const rsvps = [
+      { playerId: 's1', status: 'in', respondedAt: t(0) },
+      { playerId: 'r1', status: 'in', respondedAt: t(1) },
+      { playerId: 'r2', status: 'in', respondedAt: t(2) },
+      { playerId: 's2', status: 'in', respondedAt: t(3) },
+    ];
+    expect(spareAnswerWaitlisted({ session, rsvps, playerId: 's1', now })).toBe(false);
+    const s1Out = rsvps.map((r) => (r.playerId === 's1' ? { ...r, status: 'out' } : r));
+    expect(spareAnswerWaitlisted({ session, rsvps: s1Out, playerId: 's1', now })).toBe(true);
+  });
+
+  test('no cap: never waitlisted', () => {
+    expect(spareAnswerWaitlisted({ session: { ...session, playersNeeded: 0 }, rsvps: [], playerId: 's1', now })).toBe(false);
+  });
+});
+
+describe('planSeriesSync with spares', () => {
+  const now = new Date('2026-12-20T20:00:00Z');
+  const withSpares = { ...baseSeries, spareIds: ['s1'], playersNeeded: 12 };
+
+  test('is idempotent with spare fields set', () => {
+    const existing = materialise(planSeriesSync({ series: withSpares, seriesId: 'ser1', existingSessions: [], now }));
+    expect(planSeriesSync({ series: withSpares, seriesId: 'ser1', existingSessions: existing, now })).toEqual({
+      create: [],
+      update: [],
+      delete: [],
+    });
+  });
+
+  test('spareIds and playersNeeded edits reach future unedited sessions only', () => {
+    const past = { ...buildSessionFromSeries(withSpares, 'ser1', '2026-12-15'), id: 'ser1_20261215' };
+    const future = materialise(planSeriesSync({ series: withSpares, seriesId: 'ser1', existingSessions: [], now }));
+    future[0] = { ...future[0], edited: true };
+    const changed = { ...withSpares, spareIds: ['s1', 's2'], playersNeeded: 10 };
+    const plan = planSeriesSync({ series: changed, seriesId: 'ser1', existingSessions: [past, ...future], now });
+    expect(plan.create).toEqual([]);
+    expect(plan.delete).toEqual([]);
+    expect(plan.update).toHaveLength(7);
+    expect(plan.update.map((u) => u.id)).not.toContain(past.id);
+    expect(plan.update.map((u) => u.id)).not.toContain(future[0].id);
+    expect(plan.update.every((u) => JSON.stringify(u.data) === JSON.stringify({ spareIds: ['s1', 's2'], playersNeeded: 10 }))).toBe(true);
+  });
+
+  test('clearing the cap and the spares propagates too', () => {
+    const existing = materialise(planSeriesSync({ series: withSpares, seriesId: 'ser1', existingSessions: [], now }));
+    const plan = planSeriesSync({ series: baseSeries, seriesId: 'ser1', existingSessions: existing, now });
+    expect(plan.update).toHaveLength(8);
+    expect(plan.update.every((u) => JSON.stringify(u.data) === JSON.stringify({ spareIds: [], playersNeeded: 0 }))).toBe(true);
+  });
+});
+
+describe('answerRespondedAt', () => {
+  const old = new Date(Date.UTC(2027, 0, 1));
+  const fresh = 'SERVER_TS';
+  test('same status keeps the old stamp (it is the waitlist order)', () => {
+    expect(answerRespondedAt({ status: 'in', respondedAt: old }, 'in', fresh)).toBe(old);
+  });
+  test('a changed status, no previous answer, or no stamp to keep all get the fresh one', () => {
+    expect(answerRespondedAt({ status: 'out', respondedAt: old }, 'in', fresh)).toBe(fresh);
+    expect(answerRespondedAt(null, 'in', fresh)).toBe(fresh);
+    expect(answerRespondedAt({ status: 'in', respondedAt: null }, 'in', fresh)).toBe(fresh);
+    expect(answerRespondedAt({ status: 'in' }, 'in', fresh)).toBe(fresh);
+  });
+});
+
+describe('lineupWithAnswer and lineupPosition', () => {
+  const t = (min) => new Date(Date.UTC(2027, 0, 1, 12, min));
+  const session = { invite: 'custom', invitedPlayerIds: ['r1'], spareIds: ['s1', 's2', 's3'], playersNeeded: 2 };
+  const rsvps = [
+    { playerId: 'r1', status: 'in', respondedAt: t(0) },
+    { playerId: 's1', status: 'in', respondedAt: t(1) },
+    { playerId: 's2', status: 'in', respondedAt: t(2) },
+  ];
+  const now = t(30);
+
+  test('a new In from a spare lands at the back of the waitlist', () => {
+    const l = lineupWithAnswer({ session, rsvps, playerId: 's3', status: 'in', now });
+    expect(l.waitlistIds).toEqual(['s2', 's3']);
+    expect(lineupPosition(l, 's3')).toEqual({ lineup: 'waitlist', waitlistPosition: 2 });
+    expect(lineupPosition(l, 's1')).toEqual({ lineup: 'in', waitlistPosition: null });
+  });
+
+  test('re-answering In keeps the place; Out and clearing free it', () => {
+    expect(lineupWithAnswer({ session, rsvps, playerId: 's2', status: 'in', now }).waitlistIds).toEqual(['s2']);
+    const out = lineupWithAnswer({ session, rsvps, playerId: 's1', status: 'out', now });
+    expect(out.inIds).toEqual(['r1', 's2']);
+    expect(lineupPosition(out, 's1')).toEqual({ lineup: 'out', waitlistPosition: null });
+    const cleared = lineupWithAnswer({ session, rsvps, playerId: 's1', status: null, now });
+    expect(cleared.inIds).toEqual(['r1', 's2']);
+    expect(lineupPosition(cleared, 's1')).toEqual({ lineup: null, waitlistPosition: null });
+  });
+
+  test('a roster-mode spare gets the same answer from one player doc as from the whole roster', () => {
+    const roster = { invite: 'roster', spareIds: ['c'], playersNeeded: 2 };
+    const all = [{ id: 'a' }, { id: 'b' }, { id: 'c', isSpare: true }];
+    const rs = [
+      { playerId: 'a', status: 'in', respondedAt: t(0) },
+      { playerId: 'b', status: 'in', respondedAt: t(1) },
+    ];
+    const whole = lineupWithAnswer({ session: roster, players: all, rsvps: rs, playerId: 'c', status: 'in', now });
+    const one = lineupWithAnswer({ session: roster, players: [all[2]], rsvps: rs, playerId: 'c', status: 'in', now });
+    expect(one.inIds).toEqual(whole.inIds);
+    expect(one.waitlistIds).toEqual(['c']);
+    expect(whole.waitlistIds).toEqual(['c']);
   });
 });

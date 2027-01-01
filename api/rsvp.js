@@ -3,9 +3,15 @@
  *
  *   POST /api/rsvp  { action:'lookup', club:<clubId|slug>, token }
  *        -> { club:{name,slug}, player:{id,name}, sessions:[{ id, type, title, startsAt,
- *             location, status, cancelReason, myStatus, counts:{in,out} }] }
+ *             location, status, cancelReason, myStatus, isSpare, lineup, waitlistPosition,
+ *             counts:{in,out,waitlist,needed,short} }] }
  *   POST /api/rsvp  { action:'answer', club, token, sessionId, status:'in'|'out' }
- *        -> { ok, status }
+ *        -> { ok, status, isSpare, lineup:'in'|'waitlist'|'out', waitlistPosition, counts }
+ *
+ * `lineup` is where the player stands once sessionLineup has applied the players-needed
+ * cap: a spare who says In on a full session is on the waitlist, not in, and
+ * `waitlistPosition` (1-based) says how far back. `counts.in` is the confirmed lineup,
+ * so it matches the session page.
  *
  * POST only, the lookup included: a token in a GET query string would be written to
  * Vercel's request logs, and holding the token is answering as that player.
@@ -20,7 +26,8 @@
  *
  * - the session exists, is `scheduled`, and has not started (answers about history would
  *   rewrite who played);
- * - the player is invited, by the same `resolveInvitedIds` the app uses;
+ * - the player is invited, by the same `resolveInvitedIds` the app uses, fed the player's
+ *   own doc so a club spare (`isSpare`) is not taken for a whole-roster invitee;
  * - the write is pinned to this player's own rsvp doc with `via:'link'`.
  *
  * ## What is never returned
@@ -33,7 +40,14 @@
  * or the browser's back/forward cache must not serve one player's page to another.
  */
 
-import { resolveInvitedIds, rsvpCounts } from '../src/sessionUtils.js';
+import {
+  answerRespondedAt,
+  lineupPosition,
+  lineupWithAnswer,
+  resolveInvite,
+  resolveInvitedIds,
+  sessionLineup,
+} from '../src/sessionUtils.js';
 import { maskToken, parseRsvpRequest } from '../src/rsvpValidation.js';
 
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'volleyball-score-tracker';
@@ -116,7 +130,8 @@ async function resolveClub(db, ref) {
 }
 
 /**
- * Token -> { clubSnap, playerId, playerName }, or a Response to return as-is.
+ * Token -> { clubSnap, playerId, playerName, player }, or a Response to return as-is.
+ * `player` is `{ id, isSpare }`, the shape resolveInvite wants.
  *
  * A token whose player has since been removed from the roster is treated as dead: the
  * link should stop working the moment the person is no longer in the club, without an
@@ -132,25 +147,63 @@ async function resolveToken(db, club, token) {
   }
   const playerSnap = await clubSnap.ref.collection('players').doc(playerId).get();
   if (!playerSnap.exists) return json({ error: 'This link is not valid.' }, 404);
-  return { clubSnap, playerId, playerName: String(playerSnap.get('name') || '') };
+  return {
+    clubSnap,
+    playerId,
+    playerName: String(playerSnap.get('name') || ''),
+    player: { id: playerId, isSpare: playerSnap.get('isSpare') === true },
+  };
 }
 
 /**
- * Whether `playerId` is invited to `session`. Passing just this player as "the roster" is
- * deliberate and exact: for 'roster' sessions resolveInvitedIds means "every current club
- * player", and resolveToken has already established that this player has a player doc,
- * so membership of the full roster is known without reading the whole collection.
+ * Whether `player` is invited to `session`. Passing just this player's doc as "the roster"
+ * is deliberate and exact: for 'roster' sessions resolveInvite means "every current club
+ * player who is not a club spare, plus the listed spares", resolveToken has already
+ * established that this player has a player doc, and the doc carries `isSpare` — so
+ * membership is known without reading the whole collection.
  */
-function isInvited(session, playerId) {
-  return resolveInvitedIds(session, [playerId]).includes(playerId);
+function isInvited(session, player) {
+  return resolveInvitedIds(session, [player]).includes(player.id);
 }
+
+/**
+ * The disclosed numbers and this player's place, from a lineup. Still bare counts: which
+ * other players are in or waiting is never returned (see "What is never returned").
+ *
+ * The lineup can be computed from this one player's doc rather than the whole roster:
+ * inIds and waitlistIds depend only on the session (who is a spare is `spareIds`, minus
+ * `invitedPlayerIds` in custom mode) and the RSVPs. Only the No reply lists need the
+ * roster, and those are not disclosed here.
+ */
+function lineupSummary(lineup, session, player) {
+  return {
+    isSpare: resolveInvite(session, [player]).spareIds.includes(player.id),
+    ...lineupPosition(lineup, player.id),
+    counts: {
+      in: lineup.inIds.length,
+      out: lineup.outIds.length,
+      waitlist: lineup.waitlistIds.length,
+      needed: lineup.needed,
+      short: lineup.short,
+    },
+  };
+}
+
+// `via` too: sessionLineup counts an In from someone not invited only when an admin
+// marked it (`via: 'admin'`).
+const rsvpFromDoc = (r) => ({
+  playerId: r.id,
+  status: r.get('status'),
+  via: r.get('via') ?? null,
+  respondedAt: r.get('respondedAt') ?? null,
+});
 
 const toIso = (ts) => (ts && typeof ts.toDate === 'function' ? ts.toDate().toISOString() : null);
 
 async function handleLookup(parsed, db, Timestamp) {
   const resolved = await resolveToken(db, parsed.club, parsed.token);
   if (resolved instanceof Response) return resolved;
-  const { clubSnap, playerId, playerName } = resolved;
+  const { clubSnap, playerId, playerName, player } = resolved;
 
   const now = new Date();
   // A single range on one field orders by that field without a composite index.
@@ -162,14 +215,18 @@ async function handleLookup(parsed, db, Timestamp) {
     .limit(MAX_SCANNED)
     .get();
 
-  const mine = sessionsSnap.docs.filter((d) => isInvited(d.data(), playerId)).slice(0, MAX_SESSIONS);
+  const mine = sessionsSnap.docs.filter((d) => isInvited(d.data(), player)).slice(0, MAX_SESSIONS);
   // RSVPs per session in parallel; each subcollection is one small read of a few docs.
   const sessions = await Promise.all(
     mine.map(async (d) => {
       const s = d.data();
       const rsvpSnap = await d.ref.collection('rsvps').get();
-      const rsvps = rsvpSnap.docs.map((r) => ({ playerId: r.id, status: r.get('status') }));
-      const counts = rsvpCounts({ rsvps });
+      const rsvps = rsvpSnap.docs.map(rsvpFromDoc);
+      const { isSpare, lineup, waitlistPosition, counts } = lineupSummary(
+        sessionLineup({ session: s, players: [player], rsvps }),
+        s,
+        player
+      );
       return {
         id: d.id,
         type: s.type || '',
@@ -179,7 +236,10 @@ async function handleLookup(parsed, db, Timestamp) {
         status: s.status === 'cancelled' ? 'cancelled' : 'scheduled',
         cancelReason: s.status === 'cancelled' ? s.cancelReason || '' : '',
         myStatus: rsvps.find((r) => r.playerId === playerId)?.status || null,
-        counts: { in: counts.in, out: counts.out },
+        isSpare,
+        lineup,
+        waitlistPosition,
+        counts,
       };
     })
   );
@@ -194,36 +254,58 @@ async function handleLookup(parsed, db, Timestamp) {
 async function handleAnswer(parsed, db, FieldValue) {
   const resolved = await resolveToken(db, parsed.club, parsed.token);
   if (resolved instanceof Response) return resolved;
-  const { clubSnap, playerId } = resolved;
+  const { clubSnap, playerId, player } = resolved;
 
   const sessionRef = clubSnap.ref.collection('sessions').doc(parsed.sessionId);
-  const sessionSnap = await sessionRef.get();
-  if (!sessionSnap.exists) return json({ error: 'That session no longer exists.' }, 404);
-  const session = sessionSnap.data();
-  if (session.status !== 'scheduled') {
-    return json({ error: 'That session has been cancelled.' }, 409);
-  }
-  const startsAt = session.startsAt?.toDate?.();
-  if (!startsAt || startsAt.getTime() <= Date.now()) {
-    return json({ error: 'That session has already started.' }, 409);
-  }
-  if (!isInvited(session, playerId)) {
-    return json({ error: 'You are not on the list for that session.' }, 403);
-  }
+  const rsvpsRef = sessionRef.collection('rsvps');
 
-  // `set` without merge: the doc is exactly these fields, so a previous in-app answer's
-  // `uid` does not linger on what is now a link answer.
-  await sessionRef.collection('rsvps').doc(playerId).set({
-    playerId,
-    status: parsed.status,
-    via: 'link',
-    respondedAt: FieldValue.serverTimestamp(),
+  // A transaction, because `waitlisted` is worked out from the other RSVPs: if another
+  // answer changes an rsvp this one read, the transaction retries on fresh data instead of
+  // stamping a stale flag. It is not a hard guarantee — an rsvp doc CREATED concurrently is
+  // not one this read locked, and the app's own writes are not transactional — but it does
+  // not need to be: the lineup itself is always recomputed from `respondedAt` when read,
+  // and the flag only decides who gets the "spot opened" email. Reads are one session doc
+  // plus that session's rsvps — a few dozen small docs at most, and no player docs beyond
+  // the one resolveToken read (see lineupSummary).
+  const outcome = await db.runTransaction(async (tx) => {
+    const sessionSnap = await tx.get(sessionRef);
+    if (!sessionSnap.exists) return { error: 'That session no longer exists.', code: 404 };
+    const session = sessionSnap.data();
+    if (session.status !== 'scheduled') {
+      return { error: 'That session has been cancelled.', code: 409 };
+    }
+    const startsAt = session.startsAt?.toDate?.();
+    if (!startsAt || startsAt.getTime() <= Date.now()) {
+      return { error: 'That session has already started.', code: 409 };
+    }
+    if (!isInvited(session, player)) {
+      return { error: 'You are not on the list for that session.', code: 403 };
+    }
+
+    const rsvps = (await tx.get(rsvpsRef)).docs.map(rsvpFromDoc);
+    const previous = rsvps.find((r) => r.playerId === playerId) || null;
+    const lineup = lineupWithAnswer({ session, players: [player], rsvps, playerId, status: parsed.status });
+
+    // `set` without merge: the doc is exactly these fields, so a previous in-app answer's
+    // `uid` does not linger on what is now a link answer. `respondedAt` is the waitlist
+    // order, so the same answer again (a double tap, a retried request) keeps the old
+    // stamp rather than sending a spare to the back of the queue.
+    tx.set(rsvpsRef.doc(playerId), {
+      playerId,
+      status: parsed.status,
+      via: 'link',
+      respondedAt: answerRespondedAt(previous, parsed.status, FieldValue.serverTimestamp()),
+      waitlisted: lineup.waitlistIds.includes(playerId),
+    });
+    return { summary: lineupSummary(lineup, session, player) };
   });
+  if (outcome.error) return json({ error: outcome.error }, outcome.code);
+
   console.log(
     `[rsvp] club=${clubSnap.id} session=${parsed.sessionId} token=${maskToken(parsed.token)} ` +
-      `status=${parsed.status}`
+      `status=${parsed.status} lineup=${outcome.summary.lineup}`
   );
-  return json({ ok: true, status: parsed.status });
+  return json({ ok: true, status: parsed.status, ...outcome.summary });
 }
 
 export default {

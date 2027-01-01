@@ -7,7 +7,8 @@
 // coming?" (In / Out / Unknown); after it, "who won?" (Light vs Dark + FINAL).
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { TYPE_META, resolveInvitedIds, rsvpCounts, toDate } from './sessionUtils';
+import { TYPE_META, sessionLineup, toDate } from './sessionUtils';
+import { capHint } from './rsvpHelpers';
 import { useSessionRsvps } from './useClubSessions';
 
 // TYPE_META.accent names a Tailwind colour family. Tailwind only keeps classes it can see
@@ -81,34 +82,69 @@ function CancelledBanner({ type }) {
   );
 }
 
-/** The three big numbers. Exported for the session page, which shows the same row. */
-export function RsvpCountsRow({ counts, invitedCount, struck = false }) {
-  const cell = (value, label, colour) => (
+/**
+ * sessionLineup, with the "who hasn't answered" lists trimmed to people still on the
+ * roster. resolveInvite deliberately does not filter (see its note), so a player deleted
+ * after being picked, or listed as a spare, would otherwise sit in No reply forever with
+ * no name to show. Anyone who DID answer stays, removed or not: an In or Out is a record
+ * of the session, and the cap counts it.
+ */
+export function rosterLineup({ session, players, rsvps }) {
+  const lineup = sessionLineup({ session, players, rsvps });
+  const onRoster = new Set((players || []).map((p) => p.id));
+  const keep = (ids) => ids.filter((id) => onRoster.has(id));
+  return {
+    ...lineup,
+    unknownIds: keep(lineup.unknownIds),
+    spareUnknownIds: keep(lineup.spareUnknownIds),
+    regularIds: keep(lineup.regularIds),
+    spareIds: keep(lineup.spareIds),
+  };
+}
+
+/**
+ * The three big numbers, from a lineup (rosterLineup). Exported for the session page,
+ * which shows the same row.
+ *
+ * In is the confirmed lineup, so a spare waiting behind the cap is not counted; with a cap
+ * it reads "9 / 12" and a line below says how many short, or Full (plus the waitlist).
+ * No reply is regulars only: spares are asked by hand, and counting their silence would
+ * make every session with a long spares list look badly under-answered.
+ */
+export function RsvpCountsRow({ lineup, struck = false }) {
+  const cell = (value, label, colour, suffix = '') => (
     <div className="flex-1 flex flex-col items-center py-1">
       <span className={`text-3xl font-black tabular-nums leading-none ${struck ? 'text-red-400/70' : colour}`}>
         {value}
+        {suffix && <span className="text-lg font-bold text-slate-400"> / {suffix}</span>}
       </span>
       <span className="mt-1 text-xs font-semibold text-slate-400">{label}</span>
     </div>
   );
+  const hint = struck ? null : capHint({ needed: lineup.needed, short: lineup.short, waitlist: lineup.waitlistIds.length });
+  const regulars = lineup.regularIds.length;
+  const spares = lineup.spareIds.length;
   return (
     <div>
       <div className={`flex divide-x divide-slate-700/80 ${struck ? 'line-through' : ''}`}>
-        {cell(counts.in, 'In', 'text-emerald-400')}
-        {cell(counts.out, 'Out', 'text-red-400')}
-        {cell(counts.unknown, 'Unknown', 'text-slate-300')}
+        {cell(lineup.inIds.length, 'In', 'text-emerald-400', lineup.needed ? String(lineup.needed) : '')}
+        {cell(lineup.outIds.length, 'Out', 'text-red-400')}
+        {cell(lineup.unknownIds.length, 'No reply', 'text-slate-300')}
       </div>
       <p className="mt-2 text-center text-xs text-slate-500">
-        {invitedCount} player{invitedCount === 1 ? '' : 's'}
+        {hint && (
+          <span className={`font-semibold ${hint.full ? 'text-emerald-300' : 'text-amber-300'}`}>{hint.text} · </span>
+        )}
+        {regulars} player{regulars === 1 ? '' : 's'}
+        {spares > 0 ? ` · ${spares} spare${spares === 1 ? '' : 's'}` : ''}
       </p>
     </div>
   );
 }
 
-function UpcomingBody({ session, clubId, playerIds }) {
+function UpcomingBody({ session, clubId, players }) {
   const rsvps = useSessionRsvps(clubId, session.id);
-  const invitedIds = resolveInvitedIds(session, playerIds);
-  const counts = rsvpCounts({ invitedIds, rsvps });
+  const lineup = rosterLineup({ session, players, rsvps });
   const start = toDate(session.startsAt);
   const cancelled = session.status === 'cancelled';
 
@@ -129,7 +165,7 @@ function UpcomingBody({ session, clubId, playerIds }) {
         </div>
       </div>
       {cancelled && <CancelledBanner type={session.type} />}
-      <RsvpCountsRow counts={counts} invitedCount={invitedIds.length} struck={cancelled} />
+      <RsvpCountsRow lineup={lineup} struck={cancelled} />
     </div>
   );
 }
@@ -193,11 +229,12 @@ function PastBody({ session, myPlayerId }) {
 }
 
 /**
- * `playerIds` is the club's current player ids, needed to resolve who a whole-roster
- * session invites (see resolveInvitedIds). `myPlayerId` is the signed-in account's linked
+ * `players` is the club's current player docs (with `isSpare`), needed to resolve who a
+ * whole-roster session invites and who is a spare (see resolveInvite). Docs, not bare
+ * ids: with ids alone every club spare would be counted as invited with the roster. `myPlayerId` is the signed-in account's linked
  * roster entry, if any, for the win/loss colouring on past cards.
  */
-export default function SessionCard({ session, slug, clubId, playerIds, variant = 'upcoming', myPlayerId }) {
+export default function SessionCard({ session, slug, clubId, players, variant = 'upcoming', myPlayerId }) {
   return (
     <Link
       to={`/c/${slug}/s/${session.id}`}
@@ -206,7 +243,7 @@ export default function SessionCard({ session, slug, clubId, playerIds, variant 
       {variant === 'past' ? (
         <PastBody session={session} myPlayerId={myPlayerId} />
       ) : (
-        <UpcomingBody session={session} clubId={clubId} playerIds={playerIds} />
+        <UpcomingBody session={session} clubId={clubId} players={players} />
       )}
     </Link>
   );

@@ -4,12 +4,16 @@
  * Two callers, told apart by the bearer token alone:
  *
  *   Cron   GET|POST  Authorization: Bearer ${CRON_SECRET}   (or ?secret=, like sync-sessions)
- *          -> every scheduled session in the next 7 days that `dueForReminder` says is
- *             inside its reminder window and not yet reminded.
- *   Admin  POST { club, sessionId }   Authorization: Bearer <Firebase ID token>
+ *          -> the regulars of every scheduled session in the next 7 days that
+ *             `dueForReminder` says is inside its reminder window and not yet reminded;
+ *          -> and, for every scheduled session in the same 7 days with `playersNeeded > 0`,
+ *             the "a spot opened" email to spares the waitlist has just promoted.
+ *   Admin  POST { club, sessionId, audience? }   Authorization: Bearer <Firebase ID token>
  *          -> that one session now, whatever the window, as long as it is scheduled and
- *             has not started. Caller must be a club admin (member doc role 'admin') or a
- *             super admin, the same two ways firestore.rules' isClubAdmin() lets them in.
+ *             has not started. `audience` is 'regulars' (default: "Email everyone now")
+ *             or 'spares' ("Email spares"). Caller must be a club admin (member doc role
+ *             'admin') or a super admin, the same two ways firestore.rules'
+ *             isClubAdmin() lets them in.
  *
  * Messaging is hybrid: this endpoint does the email half. WhatsApp and SMS are one-tap
  * links on the admin's own phone (src/SessionRemindersPanel.js), so there is no Twilio
@@ -37,10 +41,34 @@
  * The admin "Email everyone now" deliberately skips the claim check: an admin re-sending
  * after the automatic reminder is a choice, not a race, and the rate limit bounds it.
  *
+ * ## Spares: asked by hand, told once when promoted
+ *
+ * Spares are never reminded automatically — the reminder above (cron and admin) goes to
+ * REGULARS only: `resolveInvite(session, players).regularIds`, with player docs so club
+ * spares (`isSpare`) fall out of "Whole roster". The admin asks spares from the "Ask
+ * spares" panel: WhatsApp/SMS links on their own phone, or `audience: 'spares'` here,
+ * which emails every spare who has not already said In ("A spot may be open … tap In to
+ * claim it"). That send leaves `remindedAt` alone (it belongs to the regulars' reminder)
+ * and uses its own Idempotency-Key base, unique per call.
+ *
+ * Promotion: the waitlist is never stored — sessionLineup computes it from the RSVPs —
+ * so "a spot opened" is noticed here, hourly. A spare is emailed when they are in the
+ * lineup's `inIds`, their RSVP is stamped `waitlisted: true` (they were behind the cap
+ * when they answered, or have been pushed back behind it since), and they are not yet in
+ * the session's `waitlistNotifiedIds`. The same hourly pass requeues any spare the lineup
+ * has pushed back onto the waitlist — a confirmed spare bumped by a regular's later In:
+ * it re-stamps their RSVP `waitlisted: true` and drops them from `waitlistNotifiedIds`,
+ * so moving back In is emailed like a first promotion (no email for being bumped).
+ * Exactly once, by the `remindedAt` pattern: one transaction requeues, re-checks, and
+ * adds the promoted to `waitlistNotifiedIds` BEFORE the send; the send's Idempotency-Key
+ * is per session, player and claim; and a send that fails entirely releases that spare's
+ * claim so the next run retries. See promoteWaitlisted.
+ *
  * ## Recipients and links
  *
- * Every invited player (resolveInvitedIds, the same rule as the app) with an address in
- * `playerContacts` — answered or not; the copy differs (src/reminderMessages.js). A player
+ * The chosen audience (regulars, asked spares, or promoted spares) with an address in
+ * `playerContacts`. Regulars are mailed answered or not; the copy differs
+ * (src/reminderMessages.js). A player
  * with no contact address but a linked account (`players/{id}.uid` — typically someone
  * an admin added from their public profile) is mailed at `users/{uid}.email` instead.
  * That address is read here and nowhere else: the club never sees it. Players
@@ -52,8 +80,8 @@
  * Tokens and email addresses never reach the logs in full (maskToken / maskEmail).
  */
 
-import { resolveInvitedIds } from '../src/sessionUtils.js';
-import { dueForReminder, reminderEmail } from '../src/reminderMessages.js';
+import { resolveInvite, sessionLineup, waitlistResets } from '../src/sessionUtils.js';
+import { dueForReminder, promotionEmail, reminderEmail, spareAskEmail } from '../src/reminderMessages.js';
 import { rsvpPath } from '../src/rsvpPaths.js';
 import { SESSION_ID_RE, maskToken, parseClubRef } from '../src/rsvpValidation.js';
 
@@ -177,6 +205,8 @@ async function clubContext(clubRef, cache) {
     name: String(clubSnap.get('name') || ''),
     slug: String(clubSnap.get('slug') || clubRef.id),
     nameById: new Map(playersSnap.docs.map((d) => [d.id, String(d.get('name') || '')])),
+    // resolveInvite needs `isSpare`: club spares are left out of "Whole roster".
+    players: playersSnap.docs.map((d) => ({ id: d.id, isSpare: d.get('isSpare') === true })),
     uidById: new Map(
       playersSnap.docs
         .filter((d) => typeof d.get('uid') === 'string' && d.get('uid'))
@@ -202,24 +232,25 @@ async function ensureToken(ctx, playerId, FieldValue) {
   return token;
 }
 
-/**
- * Build one email per invited player with a valid address. Mints missing tokens as a
- * side effect, so call it only once the session is claimed (or, without email
- * configured, with `dryRun` to count without minting).
- */
-async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun }) {
-  const invited = resolveInvitedIds(session, [...ctx.nameById.keys()]).filter((id) => ctx.nameById.has(id));
-  if (!invited.length) return { emails: [], invited: 0, noEmail: 0 };
+// RSVPs keyed by player, in the shape sessionLineup takes. Older docs may lack the
+// `playerId` field; the doc id is the player id either way.
+const rsvpFromDoc = (d) => ({ ...d.data(), playerId: d.get('playerId') || d.id });
 
-  const contactRefs = invited.map((id) => ctx.clubRef.collection('playerContacts').doc(id));
-  const [contactSnaps, rsvpSnap] = await Promise.all([
-    db.getAll(...contactRefs),
-    sessionSnap.ref.collection('rsvps').get(),
-  ]);
+/**
+ * Build one email per recipient with a valid address. Mints missing tokens as a side
+ * effect, so call it only once the send is claimed (or, without email configured, with
+ * `dryRun` to count without minting). `compose({ playerName, link, timeZone, status })`
+ * returns `{ subject, html, text }`; `status` is the player's current answer or null.
+ */
+async function buildEmails({ db, ctx, session, rsvps, recipientIds, compose, FieldValue, dryRun }) {
+  const ids = recipientIds.filter((id) => ctx.nameById.has(id));
+  if (!ids.length) return { emails: [], invited: 0, noEmail: 0 };
+
+  const contactSnaps = await db.getAll(...ids.map((id) => ctx.clubRef.collection('playerContacts').doc(id)));
   // Every session stores the zone it was generated (or created) in, so the email names
   // the same wall-clock time the schedule shows.
   const timeZone = session.timezone || DEFAULT_TZ;
-  const statusById = new Map(rsvpSnap.docs.map((d) => [d.id, d.get('status')]));
+  const statusById = new Map(rsvps.map((r) => [r.playerId, r.status]));
 
   // The club's own address wins when it has one: the admin chose it for this player. The
   // account address is only the fallback, read in one batch for everyone who needs it.
@@ -240,7 +271,7 @@ async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun }
 
   const emails = [];
   let noEmail = 0;
-  for (const playerId of invited) {
+  for (const playerId of ids) {
     const email = addressById.get(playerId);
     if (!email) {
       noEmail += 1;
@@ -252,18 +283,18 @@ async function buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun }
     }
     const token = await ensureToken(ctx, playerId, FieldValue);
     const link = `${APP_BASE_URL}${rsvpPath(ctx.slug, token)}`;
-    const { subject, html, text } = reminderEmail({
-      clubName: ctx.name,
+    const { subject, html, text } = compose({
       playerName: ctx.nameById.get(playerId),
-      session,
       link,
       timeZone,
-      alreadyAnswered: statusById.get(playerId) || null,
+      status: statusById.get(playerId) || null,
     });
     emails.push({ to: email, token, message: { from: RESEND_FROM, to: [email], subject, html, text } });
   }
-  return { emails, invited: invited.length, noEmail };
+  return { emails, invited: ids.length, noEmail };
 }
+
+const maskedList = (emails) => emails.map((e) => `${maskEmail(e.to)}:${maskToken(e.token)}`).join(',');
 
 /**
  * Idempotency-key prefix for this send: the session plus the `remindedAt` value this run
@@ -285,7 +316,8 @@ async function claimKey(sessionSnap) {
  * A network error leaves it unknown whether Resend received the chunk, so the chunk is
  * retried once with the same `Idempotency-Key` (`${keyBase}/${chunkIndex}`): if the first
  * attempt did land, Resend replays its response instead of emailing everyone twice. Keys
- * live 24h on Resend's side, far longer than this loop.
+ * live 24h on Resend's side, far longer than this loop. A request Resend refused is not
+ * stored against its key, so a later run may reuse the key and really send.
  */
 async function sendEmails(emails, logTag, keyBase) {
   let sent = 0;
@@ -317,18 +349,22 @@ async function sendEmails(emails, logTag, keyBase) {
 }
 
 /**
- * Remind one session. `claim` (cron) makes the remindedAt write conditional on it still
- * being unset; without it (admin) remindedAt is simply stamped.
+ * Remind one session's REGULARS. Spares are never reminded automatically (they are
+ * asked by hand: askSpares below). `claim` (cron) makes the remindedAt write conditional
+ * on it still being unset; without it (admin) remindedAt is simply stamped.
  */
 async function remindSession({ db, FieldValue, sessionSnap, ctxCache, claim }) {
   const clubRef = sessionSnap.ref.parent.parent;
   const ctx = await clubContext(clubRef, ctxCache);
   const tag = `club=${clubRef.id} session=${sessionSnap.id}`;
   const session = sessionSnap.data();
+  const recipientIds = resolveInvite(session, ctx.players).regularIds;
+  const compose = (args) => reminderEmail({ clubName: ctx.name, session, alreadyAnswered: args.status, ...args });
+  const loadRsvps = async () => (await sessionSnap.ref.collection('rsvps').get()).docs.map(rsvpFromDoc);
 
   if (!process.env.RESEND_API_KEY) {
     const { emails, invited, noEmail } = await buildEmails({
-      db, ctx, sessionSnap, session, FieldValue, dryRun: true,
+      db, ctx, session, rsvps: [], recipientIds, compose, FieldValue, dryRun: true,
     });
     console.log(`[session-reminders] ${tag} RESEND_API_KEY unset; would email ${emails.length}/${invited} (no email: ${noEmail})`);
     return { sessionId: sessionSnap.id, clubId: clubRef.id, skipped: 'email-not-configured', invited, wouldSend: emails.length };
@@ -354,7 +390,9 @@ async function remindSession({ db, FieldValue, sessionSnap, ctxCache, claim }) {
   let built;
   let sent;
   try {
-    built = await buildEmails({ db, ctx, sessionSnap, session, FieldValue, dryRun: false });
+    built = await buildEmails({
+      db, ctx, session, rsvps: await loadRsvps(), recipientIds, compose, FieldValue, dryRun: false,
+    });
     sent = built.emails.length ? await sendEmails(built.emails, tag, await claimKey(sessionSnap)) : 0;
   } catch (err) {
     await release().catch(() => {});
@@ -363,10 +401,175 @@ async function remindSession({ db, FieldValue, sessionSnap, ctxCache, claim }) {
   const { emails, invited, noEmail } = built;
   if (emails.length && sent === 0) await release();
   console.log(
-    `[session-reminders] ${tag} invited=${invited} emailed=${sent}/${emails.length} noEmail=${noEmail} ` +
-      `to=[${emails.map((e) => `${maskEmail(e.to)}:${maskToken(e.token)}`).join(',')}]`
+    `[session-reminders] ${tag} regulars=${invited} emailed=${sent}/${emails.length} noEmail=${noEmail} ` +
+      `to=[${maskedList(emails)}]`
   );
   return { sessionId: sessionSnap.id, clubId: clubRef.id, invited, emailed: sent, attempted: emails.length, noEmail };
+}
+
+/**
+ * Admin "Email spares": ask this session's spares, except those who already said In (they
+ * are playing or waitlisted; "tap In to claim it" would only confuse them). A spare who
+ * said Out is asked again — plans change, and a spot may be what changes them.
+ *
+ * Never touches `remindedAt`, which belongs to the regulars' reminder: asking spares must
+ * not stop (or restart) the automatic one. No claim either — like "Email everyone now" it
+ * is a deliberate admin act, bounded by the rate limit. Its Idempotency-Key base is its
+ * own and unique per call, so only the in-request retry after a network error collapses.
+ */
+async function askSpares({ db, FieldValue, sessionSnap }) {
+  const clubRef = sessionSnap.ref.parent.parent;
+  const ctx = await clubContext(clubRef, new Map());
+  const tag = `club=${clubRef.id} session=${sessionSnap.id} spares`;
+  const session = sessionSnap.data();
+  const rsvps = (await sessionSnap.ref.collection('rsvps').get()).docs.map(rsvpFromDoc);
+  const saidIn = new Set(rsvps.filter((r) => r.status === 'in').map((r) => r.playerId));
+  const recipientIds = resolveInvite(session, ctx.players).spareIds.filter((id) => !saidIn.has(id));
+  const compose = (args) => spareAskEmail({ clubName: ctx.name, session, ...args });
+
+  const { emails, invited, noEmail } = await buildEmails({
+    db, ctx, session, rsvps, recipientIds, compose, FieldValue, dryRun: false,
+  });
+  const keyBase = `session-spares/${clubRef.id}/${sessionSnap.id}/${Date.now()}`;
+  const sent = emails.length ? await sendEmails(emails, tag, keyBase) : 0;
+  console.log(
+    `[session-reminders] ${tag} asked=${invited} emailed=${sent}/${emails.length} noEmail=${noEmail} ` +
+      `to=[${maskedList(emails)}]`
+  );
+  return { invited, emailed: sent, attempted: emails.length, noEmail };
+}
+
+/**
+ * Spares the lineup has just promoted off the waitlist and who have not been told: in
+ * `inIds`, a spare, their RSVP stamped `waitlisted: true` (behind the cap when they
+ * answered, or requeued since by promoteWaitlisted), not yet in `waitlistNotifiedIds`, and
+ * still on the roster.
+ */
+function promotedUnnotified(session, players, rsvps, nameById) {
+  const lineup = sessionLineup({ session, players, rsvps });
+  const spareSet = new Set(lineup.spareIds);
+  const notified = new Set(Array.isArray(session.waitlistNotifiedIds) ? session.waitlistNotifiedIds : []);
+  const rsvpById = new Map(rsvps.map((r) => [r.playerId, r]));
+  return lineup.inIds.filter(
+    (id) => spareSet.has(id) && rsvpById.get(id)?.waitlisted === true && !notified.has(id) && nameById.has(id)
+  );
+}
+
+/**
+ * The hourly pass over one capped session: put bumped spares back on the waitlist, then
+ * send the promotion email. Exactly once per spare per promotion:
+ *
+ * 0. Requeue: a spare confirmed In can be pushed back onto the waitlist without touching
+ *    their own answer — a regular says In later (regulars are uncapped), or the cap drops.
+ *    Their RSVP still says `waitlisted: false`, and they may be on `waitlistNotifiedIds`
+ *    from an earlier promotion; either would stop step 1 from ever noticing when they move
+ *    back In. So every spare in the lineup's `waitlistIds` gets `waitlisted: true` on their
+ *    RSVP (Admin SDK; no rule is involved) and is removed from `waitlistNotifiedIds`
+ *    (sessionUtils' waitlistResets). No email for this: being moved to the waitlist is
+ *    shown in the app, and only a spot opening is worth an email.
+ * 1. Claim: the same transaction recomputes who is newly promoted and adds them to
+ *    `waitlistNotifiedIds` — BEFORE any email goes out, the same claim-first pattern as
+ *    `remindedAt`, so overlapping runs cannot both send. Requeued and promoted spares are
+ *    disjoint (one list is the waitlist, the other is In), and the new
+ *    `waitlistNotifiedIds` is written as one computed array: the transaction read it, so
+ *    nothing can slip in between. A second run over unchanged data finds nothing to do.
+ * 2. Send each claimed spare their own email, with Idempotency-Key
+ *    `session-promotion/{club}/{session}/{player}/{session updateTime at claim}`: stable
+ *    within the claim, so the in-run retry after a network error collapses instead of
+ *    double-sending, yet new for a spare promoted again after a requeue (the requeue and
+ *    the earlier claim both changed the session doc), which Resend would otherwise swallow
+ *    as a replay for 24h. Same per-claim shape as the reminder's claimKey.
+ * 3. If a spare's send fails entirely, release their claim (arrayRemove) so the next hourly
+ *    run tries again. A spare with no address stays claimed: retrying every hour could not
+ *    help, and they can still see the lineup in the app.
+ *
+ * Without RESEND_API_KEY nothing is claimed (requeueing still happens — it is bookkeeping,
+ * not email), so configuring email later still notifies.
+ */
+async function promoteWaitlisted({ db, FieldValue, sessionSnap, ctxCache }) {
+  const clubRef = sessionSnap.ref.parent.parent;
+  const ctx = await clubContext(clubRef, ctxCache);
+  const tag = `club=${clubRef.id} session=${sessionSnap.id} promotion`;
+  const rsvpsRef = sessionSnap.ref.collection('rsvps');
+  const emailOn = !!process.env.RESEND_API_KEY;
+
+  // Cheap pre-check outside any transaction: most capped sessions have nothing to do.
+  const rsvps = (await rsvpsRef.get()).docs.map(rsvpFromDoc);
+  const lineupArgs = (session, list) => ({ session, players: ctx.players, rsvps: list });
+  const candidates = promotedUnnotified(sessionSnap.data(), ctx.players, rsvps, ctx.nameById);
+  const requeue = waitlistResets(lineupArgs(sessionSnap.data(), rsvps));
+  if (!candidates.length && !requeue.length) return null;
+
+  const { ids, requeued, session, freshRsvps, claimStamp } = await db.runTransaction(async (t) => {
+    const fresh = await t.get(sessionSnap.ref);
+    const data = fresh.exists ? fresh.data() : null;
+    const start = data?.startsAt?.toDate?.();
+    if (!data || data.status !== 'scheduled' || !start || start.getTime() <= Date.now()) {
+      return { ids: [], requeued: [], session: data, freshRsvps: [], claimStamp: null };
+    }
+    const docs = (await t.get(rsvpsRef)).docs;
+    const current = docs.map(rsvpFromDoc);
+    const refById = new Map(docs.map((d) => [rsvpFromDoc(d).playerId, d.ref]));
+    const byId = new Map(current.map((r) => [r.playerId, r]));
+
+    const requeueIds = waitlistResets(lineupArgs(data, current));
+    for (const id of requeueIds) {
+      if (byId.get(id)?.waitlisted !== true) t.update(refById.get(id), { waitlisted: true });
+    }
+    const claimIds = emailOn ? promotedUnnotified(data, ctx.players, current, ctx.nameById) : [];
+
+    const notified = Array.isArray(data.waitlistNotifiedIds) ? data.waitlistNotifiedIds : [];
+    const requeueSet = new Set(requeueIds);
+    const kept = notified.filter((id) => !requeueSet.has(id));
+    if (kept.length !== notified.length || claimIds.length) {
+      t.update(sessionSnap.ref, { waitlistNotifiedIds: [...kept, ...claimIds] });
+    }
+    return {
+      ids: claimIds,
+      requeued: requeueIds,
+      session: data,
+      freshRsvps: current,
+      claimStamp: fresh.updateTime?.toMillis?.() ?? 'unstamped',
+    };
+  });
+  if (requeued.length) console.log(`[session-reminders] ${tag} requeued=${requeued.length}`);
+  const base = { sessionId: sessionSnap.id, clubId: clubRef.id, requeued: requeued.length };
+  if (!emailOn) {
+    if (candidates.length) console.log(`[session-reminders] ${tag} RESEND_API_KEY unset; would notify ${candidates.length}`);
+    return { ...base, skipped: 'email-not-configured', promoted: candidates.length };
+  }
+  if (!ids.length) return requeued.length ? base : { ...base, skipped: 'already-claimed' };
+
+  const compose = (args) => promotionEmail({ clubName: ctx.name, session, ...args });
+  let emailed = 0;
+  let noEmail = 0;
+  const failed = [];
+  for (const playerId of ids) {
+    const release = () => sessionSnap.ref.update({ waitlistNotifiedIds: FieldValue.arrayRemove(playerId) });
+    try {
+      const built = await buildEmails({
+        db, ctx, session, rsvps: freshRsvps, recipientIds: [playerId], compose, FieldValue, dryRun: false,
+      });
+      noEmail += built.noEmail;
+      if (!built.emails.length) continue;
+      const sent = await sendEmails(
+        built.emails,
+        tag,
+        `session-promotion/${clubRef.id}/${sessionSnap.id}/${playerId}/${claimStamp}`
+      );
+      emailed += sent;
+      if (sent === 0) {
+        await release();
+        failed.push(playerId);
+      }
+      console.log(`[session-reminders] ${tag} emailed=${sent}/1 to=[${maskedList(built.emails)}]`);
+    } catch (err) {
+      await release().catch(() => {});
+      failed.push(playerId);
+      console.error(`[session-reminders] ${tag} failed for one spare:`, err.message);
+    }
+  }
+  return { ...base, promoted: ids.length, emailed, noEmail, failed: failed.length };
 }
 
 async function runCron(admin) {
@@ -396,12 +599,29 @@ async function runCron(admin) {
       errors.push({ sessionId: sessionSnap.id, error: String(err.message || err) });
     }
   }
+  // Requeues and promotion emails: every capped session in the scan, whether or not its
+  // reminder is due — a spot can open (or a spare be bumped) at any hour. Cheap for
+  // sessions with nothing to do: one read of the (small) rsvps collection, no transaction.
+  const capped = snap.docs.filter((d) => d.ref.parent.parent && Number(d.get('playersNeeded')) > 0);
+  const promotions = [];
+  for (const sessionSnap of capped) {
+    try {
+      const result = await promoteWaitlisted({ db, FieldValue, sessionSnap, ctxCache });
+      if (result) promotions.push(result);
+    } catch (err) {
+      console.error(`[session-reminders] promotion ${sessionSnap.ref.path}:`, err);
+      errors.push({ sessionId: sessionSnap.id, error: String(err.message || err) });
+    }
+  }
+
   const emailed = results.reduce((n, r) => n + (r.emailed || 0), 0);
+  const promoted = promotions.reduce((n, r) => n + (r.emailed || 0), 0);
   console.log(
-    `[session-reminders] cron scanned=${snap.size} due=${due.length} emailed=${emailed} errors=${errors.length}`
+    `[session-reminders] cron scanned=${snap.size} due=${due.length} emailed=${emailed} ` +
+      `capped=${capped.length} promotionEmails=${promoted} errors=${errors.length}`
   );
   return json(
-    { ok: errors.length === 0, scanned: snap.size, due: due.length, emailed, results, errors },
+    { ok: errors.length === 0, scanned: snap.size, due: due.length, emailed, promoted, results, promotions, errors },
     errors.length ? 500 : 200
   );
 }
@@ -417,6 +637,8 @@ async function runAdmin(request, idToken) {
   if (!club) return json({ error: 'Invalid club.' }, 400);
   const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
   if (!SESSION_ID_RE.test(sessionId)) return json({ error: 'Invalid session.' }, 400);
+  const audience = body?.audience ?? 'regulars';
+  if (audience !== 'regulars' && audience !== 'spares') return json({ error: 'Invalid audience.' }, 400);
 
   if (!process.env.RESEND_API_KEY) {
     return json({ error: 'Reminder email is not configured on this deployment.' }, 503);
@@ -458,13 +680,16 @@ async function runAdmin(request, idToken) {
     return json({ error: 'That session has already started.' }, 409);
   }
 
-  const result = await remindSession({
-    db: admin.db,
-    FieldValue: admin.FieldValue,
-    sessionSnap,
-    ctxCache: new Map(),
-    claim: false,
-  });
+  const result =
+    audience === 'spares'
+      ? await askSpares({ db: admin.db, FieldValue: admin.FieldValue, sessionSnap })
+      : await remindSession({
+          db: admin.db,
+          FieldValue: admin.FieldValue,
+          sessionSnap,
+          ctxCache: new Map(),
+          claim: false,
+        });
   if (result.attempted && !result.emailed) {
     return json({ error: 'The email service did not accept the reminders. Try again shortly.' }, 502);
   }

@@ -80,43 +80,19 @@ export function escapeHtml(value) {
 }
 
 /**
- * The automated reminder email: `{ subject, html, text }`.
- *
- * `alreadyAnswered` is the player's current answer ('in' | 'out') or falsy. Everyone
- * invited gets the email — someone who said In a week ago benefits from the nudge as
- * much as anyone — but the copy differs: an unanswered player is asked, an answered one
- * is reminded what they said and told the same link changes it.
+ * The one email layout every session email shares: brand line, heading, lead, a session
+ * card, one button carrying the personal link, and the do-not-forward footer. Every
+ * argument is plain text and escaped here.
  */
-export function reminderEmail({ clubName, playerName, session, link, timeZone, alreadyAnswered }) {
-  const what = title(session);
-  const when = formatWhen(session?.startsAt, timeZone);
-  const where = session?.location || '';
-  const club = clubName || 'your club';
-  const answered = alreadyAnswered === 'in' || alreadyAnswered === 'out' ? alreadyAnswered : null;
-  const answeredLabel = answered === 'in' ? 'In' : 'Out';
-
-  const subject = answered
-    ? `Reminder: ${what}, ${when} — you said ${answeredLabel}`
-    : `Are you in? ${what}, ${when}`;
-  const lead = answered
-    ? `You said you are ${answeredLabel} for ${what}. If your plans have changed, update your answer so the teams come out even.`
-    : `${club} has ${what} coming up. Let everyone know whether you are coming — it takes one tap.`;
-  const button = answered ? 'Change my answer' : 'Answer In or Out';
-
-  const text =
-    `Hi ${firstName(playerName)},\n\n${lead}\n\n` +
-    `${what}\n${when}${where ? `\n${where}` : ''}\n\n` +
-    `${button}: ${link}\n\n` +
-    `This link is personal to you — please do not forward it.\n— ${club}`;
-
+function emailHtml({ heading, lead, what, when, where, button, link, club }) {
   const e = escapeHtml;
-  const html = `<!doctype html>
+  return `<!doctype html>
 <html><body style="margin:0;padding:24px;background:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
   <table role="presentation" cellpadding="0" cellspacing="0" style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;">
     <tr><td style="padding:28px 28px 8px;">
       <p style="margin:0 0 4px;font-size:20px;font-weight:800;color:#0f172a;">Volley<span style="color:#f59e0b;">Scores</span></p>
       <h1 style="margin:16px 0 8px;font-size:22px;line-height:1.3;color:#0f172a;">
-        Hi ${e(firstName(playerName))}, ${answered ? 'a quick reminder' : 'are you in?'}
+        ${e(heading)}
       </h1>
       <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#334155;">${e(lead)}</p>
       <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 24px;width:100%;background:#f1f5f9;border-radius:12px;">
@@ -141,8 +117,165 @@ export function reminderEmail({ clubName, playerName, session, link, timeZone, a
     </td></tr>
   </table>
 </body></html>`;
+}
+
+/** The plain-text twin of emailHtml. */
+function emailText({ playerName, lead, what, when, where, button, link, club }) {
+  return (
+    `Hi ${firstName(playerName)},\n\n${lead}\n\n` +
+    `${what}\n${when}${where ? `\n${where}` : ''}\n\n` +
+    `${button}: ${link}\n\n` +
+    `This link is personal to you — please do not forward it.\n— ${club}`
+  );
+}
+
+/**
+ * The automated reminder email: `{ subject, html, text }`.
+ *
+ * `alreadyAnswered` is the player's current answer ('in' | 'out') or falsy. Everyone
+ * invited gets the email — someone who said In a week ago benefits from the nudge as
+ * much as anyone — but the copy differs: an unanswered player is asked, an answered one
+ * is reminded what they said and told the same link changes it.
+ */
+export function reminderEmail({ clubName, playerName, session, link, timeZone, alreadyAnswered }) {
+  const what = title(session);
+  const when = formatWhen(session?.startsAt, timeZone);
+  const where = session?.location || '';
+  const club = clubName || 'your club';
+  const answered = alreadyAnswered === 'in' || alreadyAnswered === 'out' ? alreadyAnswered : null;
+  const answeredLabel = answered === 'in' ? 'In' : 'Out';
+
+  const subject = answered
+    ? `Reminder: ${what}, ${when} — you said ${answeredLabel}`
+    : `Are you in? ${what}, ${when}`;
+  const lead = answered
+    ? `You said you are ${answeredLabel} for ${what}. If your plans have changed, update your answer so the teams come out even.`
+    : `${club} has ${what} coming up. Let everyone know whether you are coming — it takes one tap.`;
+  const button = answered ? 'Change my answer' : 'Answer In or Out';
+
+  const text = emailText({ playerName, lead, what, when, where, button, link, club });
+
+  const html = emailHtml({
+    heading: `Hi ${firstName(playerName)}, ${answered ? 'a quick reminder' : 'are you in?'}`,
+    lead,
+    what,
+    when,
+    where,
+    button,
+    link,
+    club,
+  });
 
   return { subject, html, text };
+}
+
+// ---- Spares ----
+//
+// Spares are never reminded automatically (the cron and "Email everyone now" go to
+// regulars only). An admin asks them by hand from the "Ask spares" panel, and the cron
+// sends exactly one email when the lineup promotes a waitlisted spare. What the ask says
+// depends on the lineup (sessionLineup in src/sessionUtils.js): `needed` is the cap (0 =
+// none) and `short` how many more Ins it still wants.
+
+function capped(session) {
+  return Number(session?.playersNeeded) > 0;
+}
+
+/** The "Ask spares" panel headline for a lineup. */
+export function spareHeadline(lineup) {
+  if (!lineup?.needed) return 'No player cap — every spare who says In plays';
+  if (lineup.short > 0) return `${lineup.short} spot${lineup.short === 1 ? '' : 's'} open`;
+  return 'Session full — spares who say In go on the waitlist';
+}
+
+/**
+ * One spare's WhatsApp/SMS text, with their personal link. `full` (the cap is reached)
+ * changes the ask from "claim a spot" to "join the waitlist", so nobody taps In expecting
+ * to play and finds themselves waiting.
+ */
+export function spareText({ clubName, playerName, session, link, timeZone, full }) {
+  const sign = clubName ? `\n— ${clubName}` : '';
+  const body = full
+    ? `${describe(session, timeZone)} is full right now, but say In and you go on the waitlist — you'll get an email if a spot opens: ${link}`
+    : `a spot may be open at ${describe(session, timeZone)}. Tap In to claim it: ${link}`;
+  return `Hi ${firstName(playerName)} — ${body}${sign}`;
+}
+
+/**
+ * The spares' group message. Like groupText it links the public session page only: a
+ * personal link pasted in a group would let the whole chat answer as one player.
+ */
+export function spareGroupText({ clubName, session, sessionUrl, timeZone, lineup }) {
+  const prefix = clubName ? `${clubName}: ` : '';
+  const status = !lineup?.needed
+    ? 'Spares welcome.'
+    : lineup.short > 0
+      ? `${lineup.short} spot${lineup.short === 1 ? '' : 's'} open for spares.`
+      : 'Full right now — spares who say In go on the waitlist.';
+  return `${prefix}${describe(session, timeZone)}. ${status} See the list: ${sessionUrl}\nSpares: answer In on your personal link to claim a spot.`;
+}
+
+/**
+ * The "Email spares" email: `{ subject, html, text }`. On a capped session it also says
+ * what happens if the spots go first, since spots go in the order spares answer.
+ */
+export function spareAskEmail({ clubName, playerName, session, link, timeZone }) {
+  const what = title(session);
+  const when = formatWhen(session?.startsAt, timeZone);
+  const where = session?.location || '';
+  const club = clubName || 'your club';
+  const subject = `A spot may be open: ${what}, ${when}`;
+  const lead =
+    `A spot may be open at ${what}, ${when} — tap In to claim it.` +
+    (capped(session)
+      ? ' Spots go to spares in the order they answer; if they are gone, you go on the waitlist and get an email if one opens.'
+      : '');
+  const button = 'Answer In or Out';
+  return {
+    subject,
+    text: emailText({ playerName, lead, what, when, where, button, link, club }),
+    html: emailHtml({
+      heading: `Hi ${firstName(playerName)}, a spot may be open`,
+      lead,
+      what,
+      when,
+      where,
+      button,
+      link,
+      club,
+    }),
+  };
+}
+
+/**
+ * The promotion email, sent once by the cron when a waitlisted spare moves into the
+ * lineup: `{ subject, html, text }`. The link is there to drop out, so the spot passes on
+ * to the next spare rather than going unfilled.
+ */
+export function promotionEmail({ clubName, playerName, session, link, timeZone }) {
+  const what = title(session);
+  const when = formatWhen(session?.startsAt, timeZone);
+  const where = session?.location || '';
+  const club = clubName || 'your club';
+  const subject = `A spot opened — you're in for ${what}, ${when}`;
+  const lead =
+    `A spot opened — you're in for ${what}, ${when}. You were next on the waitlist, so there is nothing else to do. ` +
+    "If you can't make it any more, say Out with your link so the next spare gets the spot.";
+  const button = 'Change my answer';
+  return {
+    subject,
+    text: emailText({ playerName, lead, what, when, where, button, link, club }),
+    html: emailHtml({
+      heading: `Hi ${firstName(playerName)}, you're in`,
+      lead,
+      what,
+      when,
+      where,
+      button,
+      link,
+      club,
+    }),
+  };
 }
 
 /**

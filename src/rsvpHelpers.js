@@ -50,11 +50,49 @@ export function playedSession(session, playerId, myStatus) {
 export function applyMyStatus(sessions, sessionId, status) {
   return (sessions || []).map((s) => {
     if (s.id !== sessionId || s.myStatus === status) return s;
-    const counts = { in: s.counts?.in || 0, out: s.counts?.out || 0 };
+    // Spread first: the lineup numbers (needed, short, waitlist) ride along unchanged
+    // until the server's answer replaces them.
+    const counts = { ...s.counts, in: s.counts?.in || 0, out: s.counts?.out || 0 };
     if (s.myStatus === 'in' || s.myStatus === 'out') {
       counts[s.myStatus] = Math.max(0, counts[s.myStatus] - 1);
     }
     if (status === 'in' || status === 'out') counts[status] += 1;
     return { ...s, myStatus: status || null, counts };
   });
+}
+
+/**
+ * The cap line under the In count: `{ text, full }` — "3 short" or "Full", plus how many
+ * spares are waiting once anyone is — or null when the session has no players-needed cap
+ * (`needed` 0), where there is nothing to be short of. Takes the shape sessionLineup
+ * returns, or the bare `{ needed, short, waitlist }` numbers /api/rsvp discloses.
+ */
+export function capHint({ needed = 0, short = 0, waitlist = 0 } = {}) {
+  if (!needed) return null;
+  const head = short > 0 ? `${short} short` : 'Full';
+  return { text: waitlist > 0 ? `${head} · ${waitlist} on the waitlist` : head, full: short <= 0 };
+}
+
+/**
+ * What a spare is told about their own answer, or null for a regular (they are never
+ * capped, so In simply means in and the buttons say it all).
+ *
+ * - no answer yet: that they are a spare, so In reads as an offer rather than a promise;
+ * - In, confirmed: "You're in.";
+ * - In, behind the cap: their place in the queue and that promotion is automatic;
+ * - In, position not known yet (the answer is still saving): the general waitlist promise
+ *   rather than a guess that might flip a second later;
+ * - Out: just the spare label.
+ */
+export function spareStatusLine({ isSpare, status, lineup, waitlistPosition }) {
+  if (!isSpare) return null;
+  if (status === 'in') {
+    if (lineup === 'in') return "You're in.";
+    if (lineup === 'waitlist' && waitlistPosition) {
+      return `You're #${waitlistPosition} on the waitlist — we'll email you if a spot opens.`;
+    }
+    return "Spare: we'll email you if a spot opens.";
+  }
+  if (status === 'out') return "You're a spare.";
+  return "You're a spare: tap In if you can play.";
 }

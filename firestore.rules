@@ -84,16 +84,59 @@ service cloud.firestore {
     function sessionRef(clubId, sessionId) {
       return /databases/$(database)/documents/clubs/$(clubId)/sessions/$(sessionId);
     }
-    function sessionOpenTo(s, playerId) {
+    //
+    // Spares mirror resolveInvite: anyone in `spareIds` may answer in either invite
+    // mode (older sessions have no `spareIds`, hence the `in` guard). In roster mode the
+    // whole roster is invited EXCEPT club spares (`players/{id}.isSpare == true`), who
+    // are left out of "Whole roster" and may only answer if this session lists them in
+    // `spareIds`. That needs the player document, which costs nothing extra: the rsvps
+    // rule has already fetched the same path in isLinkedPlayer, and repeated get()s of
+    // one document inside a request are served from cache and do not count towards the
+    // 10-call limit. A self-RSVP reads at most the member doc (via isClubAdmin on the
+    // admin branch), the player doc and the session doc — three distinct documents.
+    // isSpare is guarded with `in` because almost no player document carries it.
+    function sessionOpenTo(clubId, s, playerId) {
       return 'status' in s && s.status == 'scheduled'
         && 'startsAt' in s && s.startsAt > request.time
-        && (('invite' in s && s.invite == 'roster')
+        && (('spareIds' in s && playerId in s.spareIds)
+            || ('invite' in s && s.invite == 'roster'
+                && notClubSpare(get(playerRef(clubId, playerId)).data))
             || ((!('invite' in s) || s.invite == 'custom')
                 && 'invitedPlayerIds' in s && playerId in s.invitedPlayerIds));
     }
+    function notClubSpare(p) {
+      return !('isSpare' in p) || p.isSpare != true;
+    }
     function selfRsvpAllowed(clubId, sessionId, playerId) {
       return exists(sessionRef(clubId, sessionId))
-        && sessionOpenTo(get(sessionRef(clubId, sessionId)).data, playerId);
+        && sessionOpenTo(clubId, get(sessionRef(clubId, sessionId)).data, playerId);
+    }
+    // `respondedAt` on a self-RSVP is the waitlist order (sessionLineup sorts spares by
+    // it), so unlike `waitlisted` it cannot be trusted from the client: a spare who wrote
+    // a date from last week would jump everyone already waiting. So:
+    // - the server's clock, `respondedAt == request.time` (what serverTimestamp() writes),
+    //   is always allowed. It is required for a new answer (the doc is created, or
+    //   `status` changes), and harmless on a re-answer of the SAME status: restamping can
+    //   only move the player to the back, never ahead of anyone. Refusing it broke every
+    //   In tap from a stale page or a double tap, which writes a fresh stamp because it
+    //   does not know the status was already saved;
+    // - otherwise the status must be unchanged and the stamp already there kept as is —
+    //   a re-tap must not buy a better place. An older RSVP with no stamp (from before the
+    //   field existed) may stay unstamped, which is what answerRespondedAt() in
+    //   src/sessionUtils.js writes in that case alongside the server-clock option above.
+    // Admin writes take the admin branch and are not limited: correcting the order is an
+    // admin's call. /api/rsvp writes with the Admin SDK and stamps the server clock itself.
+    function selfRespondedAtHonest() {
+      let next = request.resource.data;
+      let fresh = 'respondedAt' in next && next.respondedAt == request.time;
+      let newAnswer = resource == null || resource.data.status != next.status;
+      let hadStamp = resource != null && 'respondedAt' in resource.data
+        && resource.data.respondedAt != null;
+      return fresh
+        || (!newAnswer && hadStamp
+            && 'respondedAt' in next && next.respondedAt == resource.data.respondedAt)
+        || (!newAnswer && !hadStamp
+            && (!('respondedAt' in next) || next.respondedAt == null));
     }
     function sessionScorerFieldsOnly() {
       return request.resource.data.diff(resource.data)
@@ -436,12 +479,21 @@ service cloud.firestore {
           allow create, update: if isLinkedPlayer(clubId, playerId)
             && selfRsvpAllowed(clubId, sessionId, playerId)
             && request.resource.data.keys()
-                 .hasOnly(['playerId', 'status', 'via', 'uid', 'respondedAt'])
+                 .hasOnly(['playerId', 'status', 'via', 'uid', 'respondedAt', 'waitlisted'])
             && request.resource.data.playerId == playerId
             && request.resource.data.status in ['in', 'out']
             && request.resource.data.via == 'app'
             && (!('uid' in request.resource.data)
-                || request.resource.data.uid == request.auth.uid);
+                || request.resource.data.uid == request.auth.uid)
+            // `waitlisted` is the app's note that this In came from a spare behind the
+            // players-needed cap. The hourly cron emails a waitlisted spare once the
+            // lineup promotes them. It is trusted from the client on purpose: the
+            // waitlist itself is computed from RSVPs when read, never from this flag, so
+            // a player who lies about it only changes whether THEY get a "spot opened"
+            // email. Only its type is checked.
+            && (!('waitlisted' in request.resource.data)
+                || request.resource.data.waitlisted is bool)
+            && selfRespondedAtHonest();
           allow delete: if isLinkedPlayer(clubId, playerId)
             && selfRsvpAllowed(clubId, sessionId, playerId);
         }
