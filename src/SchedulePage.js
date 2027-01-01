@@ -71,7 +71,6 @@ export default function SchedulePage() {
   const upcoming = useUpcomingSessions(clubId, now);
   const past = usePastSessions(clubId, now);
   const { players } = useClubPlayerList(clubId);
-  const playerIds = useMemo(() => players.map((p) => p.id), [players]);
   const myPlayerId = user ? players.find((p) => p.uid === user.uid)?.id : undefined;
 
   const source = tab === 'upcoming' ? upcoming : past;
@@ -140,7 +139,7 @@ export default function SchedulePage() {
                   session={s}
                   slug={slug}
                   clubId={clubId}
-                  playerIds={playerIds}
+                  players={players}
                   variant={tab === 'upcoming' ? 'upcoming' : 'past'}
                   myPlayerId={myPlayerId}
                 />

@@ -3,7 +3,7 @@
 // What the Live tab shows when no tournament is being scored: the next session and the
 // last few results. Most weeks a club is running scrimmages, not a tournament, and a page
 // that says "No active tournament" every Tuesday reads as broken.
-import React, { useMemo } from 'react';
+import React from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from './AuthContext';
 import SessionCard from './SessionCard';
@@ -27,7 +27,6 @@ export default function ClubHomeSessions({ clubId, slug, fallback = null }) {
   const upcoming = useUpcomingSessions(clubId, now, 5);
   const past = usePastSessions(clubId, now, 4);
   const { players } = useClubPlayerList(clubId);
-  const playerIds = useMemo(() => players.map((p) => p.id), [players]);
   const myPlayerId = user ? players.find((p) => p.uid === user.uid)?.id : undefined;
 
   if (upcoming.loading || past.loading) return null;
@@ -35,7 +34,7 @@ export default function ClubHomeSessions({ clubId, slug, fallback = null }) {
   const recent = past.sessions.slice(0, 3);
   if (!next && !recent.length) return fallback;
 
-  const cardProps = { slug, clubId, playerIds, myPlayerId };
+  const cardProps = { slug, clubId, players, myPlayerId };
 
   return (
     // The tracker page is a light surface; the session cards are the dark ones used on the

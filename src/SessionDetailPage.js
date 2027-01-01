@@ -20,17 +20,21 @@ import { useAuth } from './AuthContext';
 import { useClub } from './ClubContext';
 import { rsvpDoc, sessionDoc } from './clubPaths';
 import {
+  answerRespondedAt,
   dateStrInZone,
+  lineupPosition,
   resolveInvitedIds,
-  rsvpCounts,
+  spareAnswerWaitlisted,
   toDate,
   zonedWallTimeToDate,
 } from './sessionUtils';
+import { spareStatusLine } from './rsvpHelpers';
 import { useClubPlayerList, useSession, useSessionRsvps } from './useClubSessions';
 import SessionRemindersPanel from './SessionRemindersPanel';
 import {
   RsvpCountsRow,
   TypeChip,
+  rosterLineup,
   formatSessionDay,
   formatSessionTime,
   sessionTitle,
@@ -119,7 +123,23 @@ function StatusButtons({ status, onSet, busy, allowClear = false }) {
   );
 }
 
-function NameList({ title, colour, ids, nameOf, statusOf, admin, onAdminSet, busyId }) {
+// The small tag beside a spare's name, so an admin scanning In or Out can tell who came
+// from the spares list without cross-referencing the series.
+function SpareTag() {
+  return (
+    <span className="ml-2 shrink-0 rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-300">
+      spare
+    </span>
+  );
+}
+
+/**
+ * One titled list of names. `numbered` is for the waitlist, whose order IS the content
+ * (first in line is promoted first), so it is shown as given rather than re-sorted.
+ * `hideWhenEmpty` keeps the spares lists out of the way on sessions that have none.
+ */
+function NameList({ title, colour, ids, nameOf, statusOf, admin, onAdminSet, busyId, spareSet, numbered = false, hideWhenEmpty = false }) {
+  if (hideWhenEmpty && ids.length === 0) return null;
   return (
     <section className={cardQuiet}>
       <h2 className={`text-sm font-bold uppercase tracking-wider ${colour}`}>
@@ -129,9 +149,13 @@ function NameList({ title, colour, ids, nameOf, statusOf, admin, onAdminSet, bus
         <p className="mt-2 text-sm text-slate-500">Nobody.</p>
       ) : (
         <ul className="mt-2 divide-y divide-slate-800">
-          {ids.map((id) => (
+          {ids.map((id, i) => (
             <li key={id} className="flex items-center justify-between gap-3 py-1.5 min-h-[44px]">
-              <span className="text-slate-200 truncate">{nameOf(id)}</span>
+              <span className="flex min-w-0 items-center text-slate-200">
+                {numbered && <span className="mr-2 shrink-0 tabular-nums text-slate-500">{i + 1}.</span>}
+                <span className="truncate">{nameOf(id)}</span>
+                {spareSet?.has(id) && <SpareTag />}
+              </span>
               {admin && (
                 <StatusButtons
                   status={statusOf(id)}
@@ -299,8 +323,9 @@ function CancelPanel({ clubId, session }) {
  * Light / Dark assignment and the final score. Admins and scorers both get this — the
  * rules let a scorer change exactly these three fields (sessionScorerFieldsOnly).
  *
- * Candidates are everyone who said In plus anyone already on a team, so a player who
- * switched to Out after being picked does not silently vanish from a side.
+ * Candidates are the confirmed lineup (sessionLineup's `inIds`, so a spare still on the
+ * waitlist is not offered) plus anyone already on a team, so a player who switched to Out
+ * after being picked does not silently vanish from a side.
  */
 function TeamsAndScorePanel({ clubId, session, inIds, nameOf }) {
   const [light, setLight] = useState(() => session.lightPlayerIds || []);
@@ -425,7 +450,6 @@ export default function SessionDetailPage() {
   const [editing, setEditing] = useState(false);
 
   const playerById = useMemo(() => new Map(players.map((p) => [p.id, p])), [players]);
-  const playerIds = useMemo(() => players.map((p) => p.id), [players]);
   const nameOf = useMemo(() => (id) => playerById.get(id)?.name || 'Former player', [playerById]);
   const statusById = useMemo(() => new Map(rsvps.map((r) => [r.playerId || r.id, r.status])), [rsvps]);
   const me = user ? players.find((p) => p.uid === user.uid) : null;
@@ -450,8 +474,10 @@ export default function SessionDetailPage() {
     );
   }
 
-  const invitedIds = resolveInvitedIds(session, playerIds);
-  const counts = rsvpCounts({ invitedIds, rsvps });
+  // Player docs, not ids: `isSpare` decides who "Whole roster" leaves out.
+  const invitedIds = resolveInvitedIds(session, players);
+  const lineup = rosterLineup({ session, players, rsvps });
+  const spareSet = new Set(lineup.spareIds);
   const byName = (ids) => [...ids].sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
   const start = toDate(session.startsAt);
   const cancelled = session.status === 'cancelled';
@@ -471,15 +497,24 @@ export default function SessionDetailPage() {
       if (status === null) {
         await deleteDoc(ref);
       } else {
+        const previous = rsvps.find((r) => (r.playerId || r.id) === playerId) || null;
         // The rules pin a self-answer to exactly these keys with via 'app' and the
         // caller's own uid; an admin's answer is stamped 'admin' so the two are
         // distinguishable later.
+        //
+        // `respondedAt` is the waitlist order, so tapping the status a player already has
+        // (an admin re-marking In, say) keeps the old stamp instead of sending them to the
+        // back. `waitlisted` records whether this In lands behind the players-needed cap,
+        // worked out from the RSVPs on screen; the hourly cron uses it to email a spare
+        // once a spot opens. An admin's In for a spare is capped like anyone's: the
+        // lineup, not the writer, decides who plays.
         await setDoc(ref, {
           playerId,
           status,
           via,
           ...(via === 'app' ? { uid: user.uid } : {}),
-          respondedAt: serverTimestamp(),
+          respondedAt: answerRespondedAt(previous, status, serverTimestamp()),
+          waitlisted: status === 'in' && spareAnswerWaitlisted({ session, players, rsvps, playerId }),
         });
       }
     } catch (err) {
@@ -495,7 +530,12 @@ export default function SessionDetailPage() {
     admin: isClubAdmin,
     onAdminSet: (id, status) => writeRsvp(id, status, 'admin'),
     busyId,
+    spareSet,
   };
+  const myStatus = me ? statusById.get(me.id) || null : null;
+  const mySpareLine = me
+    ? spareStatusLine({ isSpare: spareSet.has(me.id), status: myStatus, ...lineupPosition(lineup, me.id) })
+    : null;
 
   return (
     <div className={pageShell}>
@@ -530,7 +570,7 @@ export default function SessionDetailPage() {
               {session.cancelReason && <p className="mt-0.5 text-red-200/80">{session.cancelReason}</p>}
             </div>
           )}
-          <RsvpCountsRow counts={counts} invitedCount={invitedIds.length} struck={cancelled} />
+          <RsvpCountsRow lineup={lineup} struck={cancelled} />
           {session.score && !cancelled && (
             <div className="flex justify-center gap-6 border-t border-slate-800 pt-3 text-sm">
               <span className={winner === 'light' ? 'font-bold text-white' : 'text-slate-300'}>
@@ -553,20 +593,36 @@ export default function SessionDetailPage() {
             <div className="min-w-0">
               <p className="text-sm font-semibold text-white">Are you in, {me.name?.split(' ')[0] || 'there'}?</p>
               <p className="text-xs text-slate-400">
-                {statusById.get(me.id) ? `You said ${statusById.get(me.id) === 'in' ? 'In' : 'Out'}.` : 'You have not answered yet.'}
+                {mySpareLine ||
+                  (myStatus ? `You said ${myStatus === 'in' ? 'In' : 'Out'}.` : 'You have not answered yet.')}
               </p>
             </div>
             <StatusButtons
-              status={statusById.get(me.id) || null}
+              status={myStatus}
               busy={busyId === me.id}
               onSet={(status) => writeRsvp(me.id, status, 'app')}
             />
           </section>
         )}
 
-        <NameList title="In" colour="text-emerald-400" ids={byName(counts.inIds)} {...listProps} />
-        <NameList title="Out" colour="text-red-400" ids={byName(counts.outIds)} {...listProps} />
-        <NameList title="Unknown" colour="text-slate-300" ids={byName(counts.unknownIds)} {...listProps} />
+        <NameList title="In" colour="text-emerald-400" ids={byName(lineup.inIds)} {...listProps} />
+        <NameList
+          title="Waitlist"
+          colour="text-amber-300"
+          ids={lineup.waitlistIds}
+          numbered
+          hideWhenEmpty
+          {...listProps}
+        />
+        <NameList title="Out" colour="text-red-400" ids={byName(lineup.outIds)} {...listProps} />
+        <NameList title="No reply" colour="text-slate-300" ids={byName(lineup.unknownIds)} {...listProps} />
+        <NameList
+          title="Spares — no reply"
+          colour="text-slate-400"
+          ids={byName(lineup.spareUnknownIds)}
+          hideWhenEmpty
+          {...listProps}
+        />
 
         {/* Read-only sides for everyone; the editable version is below for scorers. */}
         {!canScore && ((session.lightPlayerIds || []).length > 0 || (session.darkPlayerIds || []).length > 0) && (
@@ -591,7 +647,7 @@ export default function SessionDetailPage() {
           <TeamsAndScorePanel
             clubId={clubId}
             session={session}
-            inIds={counts.inIds}
+            inIds={lineup.inIds}
             nameOf={nameOf}
           />
         )}

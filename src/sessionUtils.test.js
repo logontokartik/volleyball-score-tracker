@@ -9,6 +9,9 @@ import {
   resolveInvite,
   sessionLineup,
   spareAnswerWaitlisted,
+  answerRespondedAt,
+  lineupWithAnswer,
+  lineupPosition,
   weekdayOf,
   TYPE_META,
   DEFAULT_TIMEZONE,
@@ -551,5 +554,61 @@ describe('planSeriesSync with spares', () => {
     const plan = planSeriesSync({ series: baseSeries, seriesId: 'ser1', existingSessions: existing, now });
     expect(plan.update).toHaveLength(8);
     expect(plan.update.every((u) => JSON.stringify(u.data) === JSON.stringify({ spareIds: [], playersNeeded: 0 }))).toBe(true);
+  });
+});
+
+describe('answerRespondedAt', () => {
+  const old = new Date(Date.UTC(2027, 0, 1));
+  const fresh = 'SERVER_TS';
+  test('same status keeps the old stamp (it is the waitlist order)', () => {
+    expect(answerRespondedAt({ status: 'in', respondedAt: old }, 'in', fresh)).toBe(old);
+  });
+  test('a changed status, no previous answer, or no stamp to keep all get the fresh one', () => {
+    expect(answerRespondedAt({ status: 'out', respondedAt: old }, 'in', fresh)).toBe(fresh);
+    expect(answerRespondedAt(null, 'in', fresh)).toBe(fresh);
+    expect(answerRespondedAt({ status: 'in', respondedAt: null }, 'in', fresh)).toBe(fresh);
+    expect(answerRespondedAt({ status: 'in' }, 'in', fresh)).toBe(fresh);
+  });
+});
+
+describe('lineupWithAnswer and lineupPosition', () => {
+  const t = (min) => new Date(Date.UTC(2027, 0, 1, 12, min));
+  const session = { invite: 'custom', invitedPlayerIds: ['r1'], spareIds: ['s1', 's2', 's3'], playersNeeded: 2 };
+  const rsvps = [
+    { playerId: 'r1', status: 'in', respondedAt: t(0) },
+    { playerId: 's1', status: 'in', respondedAt: t(1) },
+    { playerId: 's2', status: 'in', respondedAt: t(2) },
+  ];
+  const now = t(30);
+
+  test('a new In from a spare lands at the back of the waitlist', () => {
+    const l = lineupWithAnswer({ session, rsvps, playerId: 's3', status: 'in', now });
+    expect(l.waitlistIds).toEqual(['s2', 's3']);
+    expect(lineupPosition(l, 's3')).toEqual({ lineup: 'waitlist', waitlistPosition: 2 });
+    expect(lineupPosition(l, 's1')).toEqual({ lineup: 'in', waitlistPosition: null });
+  });
+
+  test('re-answering In keeps the place; Out and clearing free it', () => {
+    expect(lineupWithAnswer({ session, rsvps, playerId: 's2', status: 'in', now }).waitlistIds).toEqual(['s2']);
+    const out = lineupWithAnswer({ session, rsvps, playerId: 's1', status: 'out', now });
+    expect(out.inIds).toEqual(['r1', 's2']);
+    expect(lineupPosition(out, 's1')).toEqual({ lineup: 'out', waitlistPosition: null });
+    const cleared = lineupWithAnswer({ session, rsvps, playerId: 's1', status: null, now });
+    expect(cleared.inIds).toEqual(['r1', 's2']);
+    expect(lineupPosition(cleared, 's1')).toEqual({ lineup: null, waitlistPosition: null });
+  });
+
+  test('a roster-mode spare gets the same answer from one player doc as from the whole roster', () => {
+    const roster = { invite: 'roster', spareIds: ['c'], playersNeeded: 2 };
+    const all = [{ id: 'a' }, { id: 'b' }, { id: 'c', isSpare: true }];
+    const rs = [
+      { playerId: 'a', status: 'in', respondedAt: t(0) },
+      { playerId: 'b', status: 'in', respondedAt: t(1) },
+    ];
+    const whole = lineupWithAnswer({ session: roster, players: all, rsvps: rs, playerId: 'c', status: 'in', now });
+    const one = lineupWithAnswer({ session: roster, players: [all[2]], rsvps: rs, playerId: 'c', status: 'in', now });
+    expect(one.inIds).toEqual(whole.inIds);
+    expect(one.waitlistIds).toEqual(['c']);
+    expect(whole.waitlistIds).toEqual(['c']);
   });
 });

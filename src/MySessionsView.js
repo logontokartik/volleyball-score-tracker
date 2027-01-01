@@ -27,9 +27,19 @@ import {
 import { useAuth } from './AuthContext';
 import { useClub } from './ClubContext';
 import { playerDoc, playersCol, rsvpDoc, sessionsCol, tournamentsCol } from './clubPaths';
-import { TYPE_META, resolveInvitedIds, toDate } from './sessionUtils';
+import {
+  TYPE_META,
+  answerRespondedAt,
+  lineupPosition,
+  lineupWithAnswer,
+  resolveInvite,
+  resolveInvitedIds,
+  spareAnswerWaitlisted,
+  toDate,
+} from './sessionUtils';
+import { useSessionRsvps } from './useClubSessions';
 import { rosteredPlayerIds } from './playerUtils';
-import { TYPE_BADGE, formatSessionWhen, playedSession, sideFor } from './rsvpHelpers';
+import { TYPE_BADGE, formatSessionWhen, playedSession, sideFor, spareStatusLine } from './rsvpHelpers';
 import InOutButtons from './components/InOutButtons';
 import ConfirmDialog from './components/ConfirmDialog';
 import {
@@ -168,7 +178,68 @@ function useWindowSessions(clubId) {
   return { ...state, now };
 }
 
-function MyHistory({ clubId, slug, club, playerId, uid }) {
+/**
+ * One upcoming session with the In/Out pair.
+ *
+ * Spares get a line saying where they stand ("You're a spare", "You're in", "#2 on the
+ * waitlist"). Where they stand depends on everyone's answers, so only for a spare on a
+ * session with a players-needed cap does this open a listener on the session's rsvps —
+ * a regular is never capped, and with no cap every spare In is in, so everyone else's
+ * answers change nothing and the page keeps to its one-doc-per-session read.
+ */
+function UpcomingItem({ session: s, clubId, me, status, loaded, saving, error, sessionLink, onAnswer }) {
+  const cancelled = s.status === 'cancelled';
+  const label = TYPE_META[s.type]?.label || 'Session';
+  const isSpare = resolveInvite(s, [me]).spareIds.includes(me.id);
+  const capped = isSpare && Number(s.playersNeeded) > 0;
+  const rsvps = useSessionRsvps(clubId, capped ? s.id : null);
+  // Projected with this page's own (possibly still saving) answer, so the line moves with
+  // the button instead of lagging a round trip behind it.
+  const position = capped
+    ? lineupPosition(lineupWithAnswer({ session: s, players: [me], rsvps, playerId: me.id, status }), me.id)
+    : { lineup: status, waitlistPosition: null };
+  const spareLine = loaded ? spareStatusLine({ isSpare, status, ...position }) : null;
+
+  return (
+    <li className={cardQuiet}>
+      <TypeBadge type={s.type} />
+      <Link
+        to={sessionLink(s.id)}
+        className={`mt-1 block font-semibold text-white hover:text-amber-200 ${
+          cancelled ? 'line-through opacity-60' : ''
+        }`}
+      >
+        {s.title || label}
+      </Link>
+      <p className={`text-sm text-slate-300 ${cancelled ? 'line-through opacity-60' : ''}`}>
+        {formatSessionWhen(s.startsAt)}
+      </p>
+      {s.location && <p className="truncate text-xs text-slate-400">{s.location}</p>}
+      {cancelled ? (
+        <p className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
+          This {label.toLowerCase()} has been canceled
+          {s.cancelReason ? ` — ${s.cancelReason}` : '.'}
+        </p>
+      ) : (
+        <div className="mt-3">
+          {spareLine && (
+            <p className="mb-2 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-100">
+              {spareLine}
+            </p>
+          )}
+          <InOutButtons
+            value={status}
+            disabled={saving || !loaded}
+            onChange={(next) => onAnswer(s, next, capped ? rsvps : null)}
+          />
+          {error && <p className="mt-2 text-sm text-rose-300">{error}</p>}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function MyHistory({ clubId, slug, club, playerId, playerIsSpare, uid }) {
   const { sessions, loading, now } = useWindowSessions(clubId);
   const [statuses, setStatuses] = useState(() => new Map());
   const [saving, setSaving] = useState({});
@@ -188,16 +259,20 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
     };
   }, []);
 
+  // This player as resolveInvite wants them: the doc's `isSpare` decides whether a
+  // 'roster' session invites them at all.
+  const me = useMemo(() => ({ id: playerId, isSpare: playerIsSpare }), [playerId, playerIsSpare]);
+
   // Invited is decided by resolveInvitedIds with this player standing in for the roster:
-  // for 'roster' sessions that means "every current club player", and this player has a
-  // player doc (that is how we found them), so the answer is exact without loading the
-  // whole roster.
+  // for 'roster' sessions that means "every current club player who is not a club spare,
+  // plus the listed spares", and this player has a player doc (that is how we found them)
+  // carrying `isSpare`, so the answer is exact without loading the whole roster. Passing
+  // the bare id instead would treat a club spare as a whole-roster invitee and list
+  // sessions the rules would refuse their answer for.
   const upcoming = useMemo(
     () =>
-      sessions.filter(
-        (s) => s.startsAt && s.startsAt > now && resolveInvitedIds(s, [playerId]).includes(playerId)
-      ),
-    [sessions, now, playerId]
+      sessions.filter((s) => s.startsAt && s.startsAt > now && resolveInvitedIds(s, [me]).includes(playerId)),
+    [sessions, now, me, playerId]
   );
   const past = useMemo(
     () =>
@@ -295,22 +370,33 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
     [past, playerId, statuses]
   );
 
+  // `rsvps` is the session's live answers when UpcomingItem has them (a spare on a capped
+  // session), else null — in which case this answer cannot be waitlisted: regulars never
+  // are, and with no cap there is no waitlist.
   const answer = useCallback(
-    async (sessionId, status) => {
+    async (session, status, rsvps) => {
+      const sessionId = session.id;
       const previous = statuses.get(sessionId) ?? null;
+      // Same answer again: nothing to write. This is also what keeps `respondedAt` (the
+      // waitlist order) from being reset by a second tap.
       if (previous === status) return;
       setStatuses((m) => new Map(m).set(sessionId, status));
       setSaving((m) => ({ ...m, [sessionId]: true }));
       setErrors((m) => ({ ...m, [sessionId]: '' }));
       try {
         // Exactly the shape firestore.rules allows a linked player: via pinned to 'app',
-        // uid their own.
+        // uid their own. `waitlisted` tells the hourly cron this In was behind the cap, so
+        // it emails the spare when a spot opens. The live doc, when there is one, guards
+        // respondedAt against a status this page had stale (changed on another device).
+        const live = rsvps ? rsvps.find((r) => r.playerId === playerId) || null : null;
         await setDoc(rsvpDoc(clubId, sessionId, playerId), {
           playerId,
           status,
           via: 'app',
           uid,
-          respondedAt: serverTimestamp(),
+          respondedAt: answerRespondedAt(live, status, serverTimestamp()),
+          waitlisted:
+            status === 'in' && !!rsvps && spareAnswerWaitlisted({ session, players: [me], rsvps, playerId }),
         });
       } catch (err) {
         setStatuses((m) => new Map(m).set(sessionId, previous));
@@ -325,7 +411,7 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
         setSaving((m) => ({ ...m, [sessionId]: false }));
       }
     },
-    [clubId, playerId, uid, statuses]
+    [clubId, playerId, uid, statuses, me]
   );
 
   const sessionLink = (id) => `/c/${slug}/s/${id}`;
@@ -339,42 +425,20 @@ function MyHistory({ clubId, slug, club, playerId, uid }) {
           <p className="text-sm text-slate-400">Nothing scheduled for you in the next four weeks.</p>
         )}
         <ul className="space-y-3">
-          {upcoming.map((s) => {
-            const cancelled = s.status === 'cancelled';
-            const label = TYPE_META[s.type]?.label || 'Session';
-            return (
-              <li key={s.id} className={cardQuiet}>
-                <TypeBadge type={s.type} />
-                <Link
-                  to={sessionLink(s.id)}
-                  className={`mt-1 block font-semibold text-white hover:text-amber-200 ${
-                    cancelled ? 'line-through opacity-60' : ''
-                  }`}
-                >
-                  {s.title || label}
-                </Link>
-                <p className={`text-sm text-slate-300 ${cancelled ? 'line-through opacity-60' : ''}`}>
-                  {formatSessionWhen(s.startsAt)}
-                </p>
-                {s.location && <p className="truncate text-xs text-slate-400">{s.location}</p>}
-                {cancelled ? (
-                  <p className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
-                    This {label.toLowerCase()} has been canceled
-                    {s.cancelReason ? ` — ${s.cancelReason}` : '.'}
-                  </p>
-                ) : (
-                  <div className="mt-3">
-                    <InOutButtons
-                      value={statuses.get(s.id) || null}
-                      disabled={!!saving[s.id] || !statuses.has(s.id)}
-                      onChange={(status) => answer(s.id, status)}
-                    />
-                    {errors[s.id] && <p className="mt-2 text-sm text-rose-300">{errors[s.id]}</p>}
-                  </div>
-                )}
-              </li>
-            );
-          })}
+          {upcoming.map((s) => (
+            <UpcomingItem
+              key={s.id}
+              session={s}
+              clubId={clubId}
+              me={me}
+              status={statuses.get(s.id) || null}
+              loaded={statuses.has(s.id)}
+              saving={!!saving[s.id]}
+              error={errors[s.id]}
+              sessionLink={sessionLink}
+              onAnswer={answer}
+            />
+          ))}
         </ul>
       </section>
 
@@ -620,7 +684,14 @@ export default function MySessionsView() {
         <p className="text-sm text-slate-400">Checking the roster…</p>
       ) : player ? (
         <>
-          <MyHistory clubId={clubId} slug={slug} club={club} playerId={player.id} uid={uid} />
+          <MyHistory
+            clubId={clubId}
+            slug={slug}
+            club={club}
+            playerId={player.id}
+            playerIsSpare={player.isSpare === true}
+            uid={uid}
+          />
           <LeaveRoster
             key={player.id}
             clubId={clubId}

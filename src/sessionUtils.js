@@ -473,6 +473,47 @@ export function sessionLineup({ session, players = [], rsvps = [] }) {
 }
 
 /**
+ * The `respondedAt` to write for an answer, given the player's `previous` RSVP (or null).
+ *
+ * `respondedAt` is the waitlist order, so re-answering the SAME status must keep the old
+ * value: a spare tapping In twice (or a link page retrying a request) must not lose their
+ * place. Any change of status is a new answer and gets `fresh` (the caller's own SDK's
+ * serverTimestamp(), or a Date in tests). A previous value that is missing or null — an
+ * RSVP from before the field existed, or a pending serverTimestamp seen in a local
+ * snapshot — cannot be preserved, so it also gets `fresh`.
+ */
+export function answerRespondedAt(previous, status, fresh) {
+  return previous && previous.status === status && previous.respondedAt != null ? previous.respondedAt : fresh;
+}
+
+/**
+ * The lineup as it would be once `playerId` answers `status` ('in' | 'out', or null for
+ * "cleared"), landing at `now`. Every write path uses this to decide `waitlisted` before it
+ * writes, and the player-facing pages use it to show where an answer put the player
+ * without waiting for the write to round-trip. `respondedAt` follows answerRespondedAt.
+ */
+export function lineupWithAnswer({ session, players = [], rsvps = [], playerId, status, now = new Date() }) {
+  const others = rsvps.filter((r) => r?.playerId !== playerId);
+  if (status !== 'in' && status !== 'out') return sessionLineup({ session, players, rsvps: others });
+  const previous = rsvps.find((r) => r?.playerId === playerId) || null;
+  const respondedAt = answerRespondedAt(previous, status, now);
+  return sessionLineup({ session, players, rsvps: [...others, { playerId, status, respondedAt }] });
+}
+
+/**
+ * Where `playerId` stands in a lineup: `{ lineup: 'in' | 'waitlist' | 'out' | null,
+ * waitlistPosition }`, the position 1-based and present only on the waitlist. null means
+ * no answer on record.
+ */
+export function lineupPosition(lineup, playerId) {
+  const w = (lineup?.waitlistIds || []).indexOf(playerId);
+  if (w >= 0) return { lineup: 'waitlist', waitlistPosition: w + 1 };
+  if ((lineup?.inIds || []).includes(playerId)) return { lineup: 'in', waitlistPosition: null };
+  if ((lineup?.outIds || []).includes(playerId)) return { lineup: 'out', waitlistPosition: null };
+  return { lineup: null, waitlistPosition: null };
+}
+
+/**
  * Would an In from `playerId`, landing now, go on the waitlist? Used by every RSVP write
  * path to stamp `waitlisted` on the answer, which later tells the promotion email who was
  * once waiting (see the plan's Task 8).
@@ -480,10 +521,12 @@ export function sessionLineup({ session, players = [], rsvps = [] }) {
  * Only spares can be waitlisted. If the player already had an In on record, their
  * existing `respondedAt` is kept — re-answering the same status must not lose their
  * place — otherwise the new answer is stamped `now`, i.e. behind every earlier answer.
+ *
+ * `players` matters only for who counts as a spare, and in both invite modes that is
+ * decided by the session alone (roster mode: `spareIds`; custom: `spareIds` minus
+ * `invitedPlayerIds`), so a caller that has just the answering player's doc — /api/rsvp,
+ * My sessions — gets the same answer as one holding the whole roster.
  */
 export function spareAnswerWaitlisted({ session, players = [], rsvps = [], playerId, now = new Date() }) {
-  const previous = rsvps.find((r) => r?.playerId === playerId);
-  const respondedAt = previous?.status === 'in' && previous.respondedAt != null ? previous.respondedAt : now;
-  const next = [...rsvps.filter((r) => r?.playerId !== playerId), { playerId, status: 'in', respondedAt }];
-  return sessionLineup({ session, players, rsvps: next }).waitlistIds.includes(playerId);
+  return lineupWithAnswer({ session, players, rsvps, playerId, status: 'in', now }).waitlistIds.includes(playerId);
 }

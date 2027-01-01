@@ -11,7 +11,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import InOutButtons from './components/InOutButtons';
 import { TYPE_META } from './sessionUtils';
-import { TYPE_BADGE, applyMyStatus, formatSessionWhen } from './rsvpHelpers';
+import { TYPE_BADGE, applyMyStatus, capHint, formatSessionWhen, spareStatusLine } from './rsvpHelpers';
 import { pageGlow, pageInnerNarrow, pageShell, sectionLabel } from './communityUi';
 
 function Shell({ children }) {
@@ -36,6 +36,14 @@ function SessionRow({ session, saving, error, onAnswer }) {
   const meta = TYPE_META[session.type];
   const cancelled = session.status === 'cancelled';
   const when = formatSessionWhen(session.startsAt ? new Date(session.startsAt) : null);
+  const needed = session.counts?.needed || 0;
+  const hint = capHint({ needed, short: session.counts?.short, waitlist: session.counts?.waitlist });
+  const spareLine = spareStatusLine({
+    isSpare: session.isSpare,
+    status: session.myStatus,
+    lineup: session.lineup,
+    waitlistPosition: session.waitlistPosition,
+  });
   return (
     <li className="rounded-2xl border border-slate-700/60 bg-slate-900/60 p-4">
       <div className="flex items-start justify-between gap-3">
@@ -54,10 +62,16 @@ function SessionRow({ session, saving, error, onAnswer }) {
           {session.location && <p className="truncate text-xs text-slate-400">{session.location}</p>}
         </div>
         {!cancelled && (
-          <p className="shrink-0 text-right text-xs text-slate-400 tabular-nums">
-            <span className="font-bold text-emerald-300">{session.counts?.in || 0}</span> in ·{' '}
-            <span className="font-bold text-rose-300">{session.counts?.out || 0}</span> out
-          </p>
+          <div className="shrink-0 text-right text-xs text-slate-400 tabular-nums">
+            <p>
+              <span className="font-bold text-emerald-300">
+                {session.counts?.in || 0}
+                {needed ? ` / ${needed}` : ''}
+              </span>{' '}
+              in · <span className="font-bold text-rose-300">{session.counts?.out || 0}</span> out
+            </p>
+            {hint && <p className={hint.full ? 'text-emerald-300' : 'text-amber-300'}>{hint.text}</p>}
+          </div>
         )}
       </div>
       {cancelled ? (
@@ -67,6 +81,11 @@ function SessionRow({ session, saving, error, onAnswer }) {
         </p>
       ) : (
         <div className="mt-3">
+          {spareLine && (
+            <p className="mb-2 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-100">
+              {spareLine}
+            </p>
+          )}
           <InOutButtons value={session.myStatus} disabled={saving} onChange={onAnswer} />
           {error && <p className="mt-2 text-sm text-rose-300">{error}</p>}
         </div>
@@ -113,8 +132,14 @@ export default function RsvpLinkPage() {
     async (sessionId, status) => {
       const previous = data?.sessions.find((s) => s.id === sessionId)?.myStatus || null;
       if (previous === status) return;
-      // Optimistic: the button and the counts move now; a failure puts both back.
-      setData((d) => ({ ...d, sessions: applyMyStatus(d.sessions, sessionId, status) }));
+      // Optimistic: the button and the counts move now; a failure puts both back. The
+      // lineup position is dropped until the server answers — whether a spare's In is in
+      // or waitlisted depends on everyone else's answers, which only the server sees.
+      const withStatus = (sessions, next) =>
+        applyMyStatus(sessions, sessionId, next).map((s) =>
+          s.id === sessionId ? { ...s, lineup: null, waitlistPosition: null } : s
+        );
+      setData((d) => ({ ...d, sessions: withStatus(d.sessions, status) }));
       setSaving((m) => ({ ...m, [sessionId]: true }));
       setErrors((m) => ({ ...m, [sessionId]: '' }));
       try {
@@ -123,12 +148,26 @@ export default function RsvpLinkPage() {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ action: 'answer', club: slug, token, sessionId, status }),
         });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.error || 'Could not save your answer. Try again.');
-        }
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || 'Could not save your answer. Try again.');
+        // The server's lineup replaces the optimistic guess: confirmed counts (a waitlisted
+        // In is not counted as in) and this player's place.
+        setData((d) => ({
+          ...d,
+          sessions: d.sessions.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  isSpare: body.isSpare ?? s.isSpare,
+                  lineup: body.lineup ?? null,
+                  waitlistPosition: body.waitlistPosition ?? null,
+                  counts: body.counts || s.counts,
+                }
+              : s
+          ),
+        }));
       } catch (err) {
-        setData((d) => ({ ...d, sessions: applyMyStatus(d.sessions, sessionId, previous) }));
+        setData((d) => ({ ...d, sessions: withStatus(d.sessions, previous) }));
         setErrors((m) => ({
           ...m,
           [sessionId]:
