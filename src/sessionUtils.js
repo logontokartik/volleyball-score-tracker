@@ -167,6 +167,10 @@ export function sessionIdFor(seriesId, dateStr) {
  * a player added to the roster mid-season is automatically invited to every upcoming
  * session without rewriting them, and a removed player drops off.
  *
+ * Spares (`spareIds`) and the cap (`playersNeeded`) are copied in BOTH invite modes: a
+ * roster-mode series can still list a few outsiders as spares, and a spare listed on the
+ * series must not be pulled into "Whole roster" just because they are also on the roster.
+ *
  * `reminderHours` is copied too so the reminder cron can work from the session alone,
  * and so one-off sessions (no series) can carry their own. `timezone` likewise: reminders,
  * share messages and "edit this date" all need the zone the start time was set in, and a
@@ -201,18 +205,83 @@ function derivedFields(series, dateStr) {
     location: series.location || '',
     invite,
     invitedPlayerIds: invite === 'custom' ? [...(series.invitedPlayerIds || [])] : [],
+    spareIds: uniqueIds(series.spareIds),
+    playersNeeded: normalisePlayersNeeded(series.playersNeeded),
     reminderHours: Number(series.reminderHours) || 0,
   };
 }
 
+// Deduped, order kept, falsy entries dropped. Order matters only for display (the editor
+// lists spares in the order they were added), but it also keeps `sameValue`'s ordered
+// array comparison stable: the same series always derives the same array.
+function uniqueIds(ids) {
+  return [...new Set((Array.isArray(ids) ? ids : []).filter(Boolean))];
+}
+
+// A non-negative whole number; 0 means "no cap". Blank, negative or junk input from the
+// editor all collapse to 0 rather than to a cap nobody meant to set.
+function normalisePlayersNeeded(value) {
+  const n = Math.floor(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+// Callers pass either player docs (`{ id, isSpare }`) or, in the older call sites, bare id
+// strings. A bare id carries no `isSpare`, so nobody given that way is a club spare.
+function normalisePlayers(players) {
+  return (players || [])
+    .map((p) => (typeof p === 'string' ? { id: p, isSpare: false } : p))
+    .filter((p) => p && p.id);
+}
+
 /**
- * Who is invited to a session: the club's current player ids for 'roster' sessions, the
- * stored list otherwise. Sessions without an `invite` field (one-offs created before it
- * existed, or by hand) fall back to their stored list.
+ * Who is invited to a session, split into regulars and spares: `{ regularIds, spareIds }`.
+ *
+ * Regulars:
+ * - 'roster' sessions: the club's current players, minus club spares (`isSpare: true`),
+ *   minus anyone listed in this session's `spareIds`. Club spares stay on the roster page
+ *   but must not be swept into "Whole roster"; a series can still ask one as a spare by
+ *   listing them in `spareIds`.
+ * - anything else ('custom', or sessions with no `invite` field — one-offs created before
+ *   it existed, or by hand): the stored `invitedPlayerIds`.
+ *
+ * Spares: `spareIds` minus the regulars. Someone who is both picked and listed as a spare
+ * is a regular — the stronger invitation wins, so they are never capped or waitlisted.
+ *
+ * Spares are deliberately NOT filtered against `players`. `invitedPlayerIds` never has
+ * been either: a player deleted from the roster after being picked simply has no name to
+ * show, and callers that render names already drop unknown ids. Filtering here would also
+ * make the result depend on whether the caller passed the whole roster or a single player
+ * (MySessionsView and /api/rsvp pass just the one player), which is exactly the kind of
+ * divergence that lets the app and the api disagree about who is invited.
  */
-export function resolveInvitedIds(session, playerIds) {
-  if (session?.invite === 'roster') return [...playerIds];
-  return [...(session?.invitedPlayerIds || [])];
+export function resolveInvite(session, players) {
+  const listedSpares = uniqueIds(session?.spareIds);
+  let regularIds;
+  if (session?.invite === 'roster') {
+    const spareSet = new Set(listedSpares);
+    regularIds = uniqueIds(
+      normalisePlayers(players)
+        .filter((p) => !p.isSpare && !spareSet.has(p.id))
+        .map((p) => p.id)
+    );
+  } else {
+    regularIds = uniqueIds(session?.invitedPlayerIds);
+  }
+  const regularSet = new Set(regularIds);
+  return { regularIds, spareIds: listedSpares.filter((id) => !regularSet.has(id)) };
+}
+
+/**
+ * Everyone invited to a session, regulars then spares (see `resolveInvite`). Spares are
+ * invited too: they may RSVP, they just aren't reminded and may end up on the waitlist.
+ *
+ * `players` may be player docs or bare ids. With bare ids nobody is a club spare, so a
+ * roster session still invites every id given, plus any listed spares — the same answer
+ * as before spares existed, for every session that has no `spareIds`.
+ */
+export function resolveInvitedIds(session, players) {
+  const { regularIds, spareIds } = resolveInvite(session, players);
+  return [...regularIds, ...spareIds];
 }
 
 export function toDate(value) {
@@ -332,4 +401,89 @@ export function rsvpCounts({ invitedIds = [], rsvps = [] }) {
     outIds,
     unknownIds,
   };
+}
+
+// Sort key for the waitlist. `respondedAt` may be a Firestore Timestamp (either SDK), a
+// Date or epoch ms. A missing one (a serverTimestamp still pending in a local snapshot, or
+// an RSVP written before the field existed) sorts last: we cannot prove it came first.
+function respondedMs(rsvp) {
+  const d = toDate(rsvp?.respondedAt);
+  const ms = d ? d.getTime() : NaN;
+  return Number.isFinite(ms) ? ms : Infinity;
+}
+
+/**
+ * Who is actually playing, worked out from the session, the club's players and the RSVPs.
+ * The waitlist is never stored: it is a pure function of these three, so no write can
+ * leave it inconsistent and no security rule has to police a cap.
+ *
+ * - `inIds`: confirmed In. Regulars who said In, plus anyone not invited at all whom an
+ *   admin marked In (they are playing; the admin said so), plus the earliest-answering
+ *   spares by `respondedAt` (ties by playerId, so every reader agrees) up to whatever
+ *   room `playersNeeded` leaves after the non-spares. With no cap every spare In counts.
+ *   Regulars and admin-marked players are never capped, even past `playersNeeded`: the
+ *   cap exists to stop spares crowding out regulars, not to turn regulars away.
+ * - `waitlistIds`: the remaining spares who said In, in `respondedAt` order. When a
+ *   regular goes Out, the room reappears and the first of these moves into `inIds` on the
+ *   next read — that is the whole "promotion" mechanism.
+ * - `outIds`: every Out, invited or not (matching `rsvpCounts`).
+ * - `unknownIds`: regulars with no RSVP. `spareUnknownIds`: spares with no RSVP, listed
+ *   separately because nobody chases spares automatically.
+ * - `needed`: the cap (0 = none); `short`: how many more Ins the cap still wants.
+ *
+ * RSVPs are keyed by playerId; if the same player appears twice the last one wins, as in
+ * `rsvpCounts`.
+ */
+export function sessionLineup({ session, players = [], rsvps = [] }) {
+  const { regularIds, spareIds } = resolveInvite(session, players);
+  const spareSet = new Set(spareIds);
+  const needed = normalisePlayersNeeded(session?.playersNeeded);
+
+  const rsvpById = new Map();
+  for (const r of rsvps) {
+    if (r?.playerId) rsvpById.set(r.playerId, r);
+  }
+
+  const nonSpareIn = [];
+  const spareIn = [];
+  const outIds = [];
+  for (const [playerId, r] of rsvpById) {
+    if (r.status === 'in') (spareSet.has(playerId) ? spareIn : nonSpareIn).push(r);
+    else if (r.status === 'out') outIds.push(playerId);
+  }
+  spareIn.sort(
+    (a, b) => respondedMs(a) - respondedMs(b) || (a.playerId < b.playerId ? -1 : a.playerId > b.playerId ? 1 : 0)
+  );
+  // With no cap there is room for every spare who said In.
+  const room = needed ? Math.max(0, needed - nonSpareIn.length) : spareIn.length;
+  const inIds = [...nonSpareIn.map((r) => r.playerId), ...spareIn.slice(0, room).map((r) => r.playerId)];
+  const waitlistIds = spareIn.slice(room).map((r) => r.playerId);
+
+  return {
+    inIds,
+    waitlistIds,
+    outIds,
+    unknownIds: regularIds.filter((id) => !rsvpById.has(id)),
+    spareUnknownIds: spareIds.filter((id) => !rsvpById.has(id)),
+    regularIds,
+    spareIds,
+    needed,
+    short: needed ? Math.max(0, needed - inIds.length) : 0,
+  };
+}
+
+/**
+ * Would an In from `playerId`, landing now, go on the waitlist? Used by every RSVP write
+ * path to stamp `waitlisted` on the answer, which later tells the promotion email who was
+ * once waiting (see the plan's Task 8).
+ *
+ * Only spares can be waitlisted. If the player already had an In on record, their
+ * existing `respondedAt` is kept — re-answering the same status must not lose their
+ * place — otherwise the new answer is stamped `now`, i.e. behind every earlier answer.
+ */
+export function spareAnswerWaitlisted({ session, players = [], rsvps = [], playerId, now = new Date() }) {
+  const previous = rsvps.find((r) => r?.playerId === playerId);
+  const respondedAt = previous?.status === 'in' && previous.respondedAt != null ? previous.respondedAt : now;
+  const next = [...rsvps.filter((r) => r?.playerId !== playerId), { playerId, status: 'in', respondedAt }];
+  return sessionLineup({ session, players, rsvps: next }).waitlistIds.includes(playerId);
 }
